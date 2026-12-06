@@ -1,0 +1,356 @@
+From 0348557860c5bd73528a2e00a71df839cf15f0af Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?L=C3=A9on=20Tiek=C3=B6tter?= <leon@tiekoetter.com>
+Date: Sun, 6 Dec 2026 21:07:18 +0100
+Subject: [PATCH] Report YouTube's bot check as a companion error
+
+When YouTube takes companion for a bot it answers LOGIN_REQUIRED with
+"Sign in to confirm you're not a bot". Passed on unchanged, Invidious
+shows that to the viewer, who can neither sign in there nor do anything
+about it.
+
+Replace it with a message that names companion as the cause, says that
+trying again in a few seconds or minutes should be enough, and quotes
+YouTube's response. The sign-in screen is dropped and the status becomes
+ERROR, like the other errors companion writes itself, so the latest
+version, DASH manifest and captions routes answer 503 with the same text
+instead of a generic failure.
+
+Only the bot check is rewritten, recognised by its English and German
+wording. Age-restricted, private and "Please sign in" responses, which
+also answer LOGIN_REQUIRED, keep YouTube's wording. Metrics still see the
+original response.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ src/lib/helpers/youtubePlayerHandling.ts     |  7 +-
+ src/lib/helpers/youtubeSessionRecovery.ts    | 66 ++++++++++----
+ src/routes/invidious_routes/captions.ts      |  8 +-
+ src/routes/invidious_routes/dashManifest.ts  |  8 +-
+ src/routes/invidious_routes/latestVersion.ts |  8 +-
+ src/tests/youtubeSessionRecovery_test.ts     | 95 ++++++++++++++++++++
+ 6 files changed, 162 insertions(+), 30 deletions(-)
+
+diff --git a/src/lib/helpers/youtubePlayerHandling.ts b/src/lib/helpers/youtubePlayerHandling.ts
+index b459a05..4be56e4 100644
+--- a/src/lib/helpers/youtubePlayerHandling.ts
++++ b/src/lib/helpers/youtubePlayerHandling.ts
+@@ -18,7 +18,10 @@ const { youtubePlayerReq } = await import(youtubePlayerReqLocation);
+ 
+ import type { Config } from "./config.ts";
+ import { getKv } from "./kv.ts";
+-import type { YoutubeSessionRecovery } from "./youtubeSessionRecovery.ts";
++import {
++    explainYoutubeBlock,
++    type YoutubeSessionRecovery,
++} from "./youtubeSessionRecovery.ts";
+ 
+ export const youtubePlayerParsing = async ({
+     innertubeClient,
+@@ -177,6 +180,8 @@ export const youtubePlayerParsing = async ({
+             }
+         } else {
+             metrics?.checkInnertubeResponse(videoData);
++            const blocked = explainYoutubeBlock(videoData.playabilityStatus);
++            if (blocked) videoOnlyNecessaryInfo.playabilityStatus = blocked;
+         }
+ 
+         return videoOnlyNecessaryInfo;
+diff --git a/src/lib/helpers/youtubeSessionRecovery.ts b/src/lib/helpers/youtubeSessionRecovery.ts
+index ac49e19..f34b51d 100644
+--- a/src/lib/helpers/youtubeSessionRecovery.ts
++++ b/src/lib/helpers/youtubeSessionRecovery.ts
+@@ -30,16 +30,60 @@ const PlayabilitySchema = z.object({
+ 
+ const FAILED_MESSAGE =
+     "Companion could not restore its YouTube connection. Please try again shortly.";
++const BLOCKED_MESSAGE =
++    "Companion error: YouTube temporarily refused this instance's request, so the video could not be loaded. This is a problem on the server; you do not need to sign in or change anything. Trying again in a few seconds or minutes should be enough.";
+ const MAX_RECOVERY_INTERVAL_MS = 5 * 60_000;
+ 
+-export function sessionRecoveryMessage(data: unknown): string | undefined {
++const normalise = (text: string) =>
++    text.replace(/\u2019/g, "'").replace(/\s+/g, " ").trim().toLowerCase();
++
++// Invidious shows the subreason if there is one and the reason otherwise.
++function companionError(message: string) {
++    return {
++        status: "ERROR",
++        reason: message,
++        errorScreen: {
++            playerErrorMessageRenderer: {
++                reason: { simpleText: message },
++                subreason: { simpleText: message },
++            },
++        },
++    };
++}
++
++// The messages companion wrote itself, which routes answer with a 503.
++export function companionErrorMessage(data: unknown): string | undefined {
+     const parsed = z.object({
+         playabilityStatus: z.object({
+             status: z.literal("ERROR"),
+-            reason: z.literal(FAILED_MESSAGE),
++            reason: z.string(),
+         }),
+     }).safeParse(data);
+-    return parsed.success ? parsed.data.playabilityStatus.reason : undefined;
++    if (!parsed.success) return;
++    const { reason } = parsed.data.playabilityStatus;
++    return reason === FAILED_MESSAGE || reason.startsWith(BLOCKED_MESSAGE)
++        ? reason
++        : undefined;
++}
++
++// YouTube's bot check is aimed at companion. Passed on as it is, it reads
++// as an instruction to the viewer, who can neither sign in here nor fix it.
++// Age-restricted and private videos also answer LOGIN_REQUIRED and are left
++// alone.
++export function explainYoutubeBlock(playabilityStatus: unknown) {
++    const parsed = z.object({
++        status: z.literal("LOGIN_REQUIRED"),
++        reason: z.string(),
++    }).safeParse(playabilityStatus);
++    if (
++        !parsed.success ||
++        !/confirm you(?:'re| are) not a bot|dass du kein bot bist/.test(
++            normalise(parsed.data.reason),
++        )
++    ) return;
++    return companionError(
++        `${BLOCKED_MESSAGE} YouTube's response: "${parsed.data.reason.trim()}"`,
++    );
+ }
+ 
+ export function isTemporaryPlayerFailure(response: ApiResponse): boolean {
+@@ -61,10 +105,7 @@ export function isTemporaryPlayerFailure(response: ApiResponse): boolean {
+         .some((value) =>
+             typeof value === "string" &&
+             /^(?:this content (?:isn't|is not) available[,!.]? try again later|video nicht verfügbar)[.!]?$/
+-                .test(
+-                    value.replace(/\u2019/g, "'").replace(/\s+/g, " ").trim()
+-                        .toLowerCase(),
+-                )
++                .test(normalise(value))
+         );
+ }
+ 
+@@ -243,16 +284,7 @@ export class YoutubeSessionRecovery {
+             ...response,
+             data: {
+                 ...response?.data,
+-                playabilityStatus: {
+-                    status: "ERROR",
+-                    reason: FAILED_MESSAGE,
+-                    errorScreen: {
+-                        playerErrorMessageRenderer: {
+-                            reason: { simpleText: FAILED_MESSAGE },
+-                            subreason: { simpleText: FAILED_MESSAGE },
+-                        },
+-                    },
+-                },
++                playabilityStatus: companionError(FAILED_MESSAGE),
+             },
+         };
+     }
+diff --git a/src/routes/invidious_routes/captions.ts b/src/routes/invidious_routes/captions.ts
+index e3a7bed..ac31f7f 100644
+--- a/src/routes/invidious_routes/captions.ts
++++ b/src/routes/invidious_routes/captions.ts
+@@ -10,7 +10,7 @@ import { handleTranscripts } from "../../lib/helpers/youtubeTranscriptsHandling.
+ import { HTTPException } from "hono/http-exception";
+ import { validateVideoId } from "../../lib/helpers/validateVideoId.ts";
+ import { TOKEN_MINTER_NOT_READY_MESSAGE } from "../../constants.ts";
+-import { sessionRecoveryMessage } from "../../lib/helpers/youtubeSessionRecovery.ts";
++import { companionErrorMessage } from "../../lib/helpers/youtubeSessionRecovery.ts";
+ 
+ interface AvailableCaption {
+     label: string;
+@@ -71,9 +71,9 @@ captionsHandler.get("/:videoId", async (c) => {
+         signal: c.req.raw.signal,
+     });
+ 
+-    const recoveryMessage = sessionRecoveryMessage(youtubePlayerResponseJson);
+-    if (recoveryMessage) {
+-        throw new HTTPException(503, { message: recoveryMessage });
++    const companionError = companionErrorMessage(youtubePlayerResponseJson);
++    if (companionError) {
++        throw new HTTPException(503, { message: companionError });
+     }
+     // The request may have been held across a session refresh, which
+     // terminates the token worker of the session it started with.
+diff --git a/src/routes/invidious_routes/dashManifest.ts b/src/routes/invidious_routes/dashManifest.ts
+index 71edbb3..85a9c56 100644
+--- a/src/routes/invidious_routes/dashManifest.ts
++++ b/src/routes/invidious_routes/dashManifest.ts
+@@ -9,7 +9,7 @@ import { HTTPException } from "hono/http-exception";
+ import { encryptQuery } from "../../lib/helpers/encryptQuery.ts";
+ import { validateVideoId } from "../../lib/helpers/validateVideoId.ts";
+ import { TOKEN_MINTER_NOT_READY_MESSAGE } from "../../constants.ts";
+-import { sessionRecoveryMessage } from "../../lib/helpers/youtubeSessionRecovery.ts";
++import { companionErrorMessage } from "../../lib/helpers/youtubeSessionRecovery.ts";
+ import type { HonoVariables } from "../../lib/types/HonoVariables.ts";
+ 
+ const dashManifest = new Hono<{ Variables: HonoVariables }>();
+@@ -58,9 +58,9 @@ dashManifest.get("/:videoId", async (c) => {
+         sessionRecovery: c.get("sessionRecovery"),
+         signal: c.req.raw.signal,
+     });
+-    const recoveryMessage = sessionRecoveryMessage(youtubePlayerResponseJson);
+-    if (recoveryMessage) {
+-        throw new HTTPException(503, { message: recoveryMessage });
++    const companionError = companionErrorMessage(youtubePlayerResponseJson);
++    if (companionError) {
++        throw new HTTPException(503, { message: companionError });
+     }
+     const videoInfo = youtubeVideoInfo(
+         c.get("sessionRecovery")?.current.innertubeClient ?? innertubeClient,
+diff --git a/src/routes/invidious_routes/latestVersion.ts b/src/routes/invidious_routes/latestVersion.ts
+index 076fa2c..d8472a8 100644
+--- a/src/routes/invidious_routes/latestVersion.ts
++++ b/src/routes/invidious_routes/latestVersion.ts
+@@ -8,7 +8,7 @@ import { verifyRequest } from "../../lib/helpers/verifyRequest.ts";
+ import { encryptQuery } from "../../lib/helpers/encryptQuery.ts";
+ import { validateVideoId } from "../../lib/helpers/validateVideoId.ts";
+ import { TOKEN_MINTER_NOT_READY_MESSAGE } from "../../constants.ts";
+-import { sessionRecoveryMessage } from "../../lib/helpers/youtubeSessionRecovery.ts";
++import { companionErrorMessage } from "../../lib/helpers/youtubeSessionRecovery.ts";
+ import type { HonoVariables } from "../../lib/types/HonoVariables.ts";
+ 
+ const latestVersion = new Hono<{ Variables: HonoVariables }>();
+@@ -62,9 +62,9 @@ latestVersion.get("/", async (c) => {
+         sessionRecovery: c.get("sessionRecovery"),
+         signal: c.req.raw.signal,
+     });
+-    const recoveryMessage = sessionRecoveryMessage(youtubePlayerResponseJson);
+-    if (recoveryMessage) {
+-        throw new HTTPException(503, { message: recoveryMessage });
++    const companionError = companionErrorMessage(youtubePlayerResponseJson);
++    if (companionError) {
++        throw new HTTPException(503, { message: companionError });
+     }
+     const videoInfo = youtubeVideoInfo(
+         c.get("sessionRecovery")?.current.innertubeClient ?? innertubeClient,
+diff --git a/src/tests/youtubeSessionRecovery_test.ts b/src/tests/youtubeSessionRecovery_test.ts
+index a3ebb11..2e9d1ee 100644
+--- a/src/tests/youtubeSessionRecovery_test.ts
++++ b/src/tests/youtubeSessionRecovery_test.ts
+@@ -9,6 +9,7 @@ import latestVersion from "../routes/invidious_routes/latestVersion.ts";
+ import dashManifest from "../routes/invidious_routes/dashManifest.ts";
+ import captions from "../routes/invidious_routes/captions.ts";
+ import {
++    explainYoutubeBlock,
+     isTemporaryPlayerFailure,
+     RetryableYoutubeSessionError,
+     type YoutubeSession,
+@@ -35,6 +36,71 @@ function playerResponse(
+     };
+ }
+ 
++// As YouTube's WEB client answers a request it takes for a bot.
++function botCheck(
++    reason = "Sign in to confirm you\u2019re not a bot",
++): ApiResponse {
++    return {
++        success: true,
++        status_code: 200,
++        data: {
++            playabilityStatus: {
++                status: "LOGIN_REQUIRED",
++                reason,
++                errorScreen: {
++                    playerInterstitialRenderer: {
++                        content: {
++                            interstitialViewModel: {
++                                title: { content: reason },
++                                description: {
++                                    content: "This helps protect our community",
++                                },
++                            },
++                        },
++                    },
++                },
++            },
++        },
++    };
++}
++
++Deno.test("YouTube's bot check is reported as a companion error that names the original message", () => {
++    for (
++        const reason of [
++            "Sign in to confirm you\u2019re not a bot",
++            "Melde dich an, damit wir sehen, dass du kein Bot bist",
++        ]
++    ) {
++        const explained = explainYoutubeBlock(
++            botCheck(reason).data.playabilityStatus,
++        )!;
++        assertEquals(explained.status, "ERROR");
++        assertEquals(explained.reason.startsWith("Companion error:"), true);
++        assertEquals(explained.reason.endsWith(`"${reason}"`), true);
++        // Invidious prefers the subreason, and nothing may offer a sign-in.
++        assertEquals(explained.errorScreen, {
++            playerErrorMessageRenderer: {
++                reason: { simpleText: explained.reason },
++                subreason: { simpleText: explained.reason },
++            },
++        });
++    }
++});
++
++Deno.test("sign-in requirements that are not a bot check keep YouTube's wording", () => {
++    for (
++        const [status, reason] of [
++            ["LOGIN_REQUIRED", "Sign in to confirm your age"],
++            ["LOGIN_REQUIRED", "Please sign in"],
++            ["LOGIN_REQUIRED", "This video is private"],
++            ["UNPLAYABLE", "Sign in to confirm you\u2019re not a bot"],
++            ["OK", undefined],
++        ]
++    ) {
++        assertEquals(explainYoutubeBlock({ status, reason }), undefined);
++    }
++});
++
+ Deno.test("temporary player failure detection excludes genuine availability errors", () => {
+     assertEquals(isTemporaryPlayerFailure(playerResponse()), true);
+     assertEquals(
+@@ -916,6 +982,35 @@ Deno.test("player recovery endpoints hold requests and provide useful fallback r
+             assertEquals((await response.text()).startsWith("WEBVTT"), true);
+             assertEquals(fetched, ["fresh-token"]);
+         });
++        await test.step("bot check reaches every endpoint as a companion error", async () => {
++            const app = makeApp(
++                new YoutubeSessionRecovery(
++                    apiSession(botCheck(), "token"),
++                    () => Promise.reject(new Error("unused")),
++                    options(),
++                ),
++            );
++            const response = await playerRequest(app);
++            assertEquals(response.status, 200);
++            const { playabilityStatus } = await response.json();
++            assertEquals(playabilityStatus.status, "ERROR");
++            assertEquals(
++                playabilityStatus.errorScreen.playerErrorMessageRenderer
++                    .subreason.simpleText,
++                playabilityStatus.reason,
++            );
++            for (
++                const path of [
++                    "/latest_version?id=jNQXAC9IVRw&itag=18",
++                    "/api/manifest/dash/id/jNQXAC9IVRw",
++                    "/api/v1/captions/jNQXAC9IVRw",
++                ]
++            ) {
++                const failed = await app.request(path);
++                assertEquals(failed.status, 503);
++                assertEquals(await failed.text(), playabilityStatus.reason);
++            }
++        });
+         for (
+             const path of [
+                 "/latest_version?id=jNQXAC9IVRw&itag=18",
+-- 
+2.56.1
+

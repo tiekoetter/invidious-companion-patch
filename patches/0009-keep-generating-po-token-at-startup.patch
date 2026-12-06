@@ -1,0 +1,164 @@
+From 2862a18cce258e0c1c12b05ae9ec22365cb5570c Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?L=C3=A9on=20Tiek=C3=B6tter?= <leon@tiekoetter.com>
+Date: Sun, 6 Dec 2026 20:53:25 +0100
+Subject: [PATCH] Keep generating a PO token at startup until one is valid
+
+Startup made five attempts and then left the instance without a token
+until the scheduled job ran, which can be minutes away. Every request
+fails in the meantime.
+
+Keep generating instead, once a minute after the first few attempts,
+until a session with a token minter exists, whether startup or the
+scheduled job produced it. The error is still logged after the fifth
+failure, and the generation failure metric now counts every failed
+startup attempt instead of only the last one.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ src/lib/helpers/youtubeSessionRecovery.ts | 23 ++++++++++-
+ src/main.ts                               | 21 ++++++----
+ src/tests/youtubeSessionRecovery_test.ts  | 49 +++++++++++++++++++++++
+ 3 files changed, 84 insertions(+), 9 deletions(-)
+
+diff --git a/src/lib/helpers/youtubeSessionRecovery.ts b/src/lib/helpers/youtubeSessionRecovery.ts
+index 3f98ea8..ac49e19 100644
+--- a/src/lib/helpers/youtubeSessionRecovery.ts
++++ b/src/lib/helpers/youtubeSessionRecovery.ts
+@@ -1,4 +1,4 @@
+-import { abortable } from "@std/async";
++import { abortable, delay } from "@std/async";
+ import type { ApiResponse, Innertube } from "youtubei.js";
+ import { z } from "zod";
+ import type { TokenMinter } from "../jobs/potoken.ts";
+@@ -101,6 +101,27 @@ export class YoutubeSessionRecovery {
+         return this.#refreshing ?? this.#generate(0);
+     }
+ 
++    // Startup: without a usable session nothing can be served, so keep
++    // generating, however often that fails, until `ready` holds. It can also
++    // start to hold because a scheduled refresh succeeded in the meantime.
++    async refreshUntil(
++        ready: (session: YoutubeSession) => boolean,
++        onFailure: (err: unknown, failures: number) => void,
++        delayMs = { min: 1_000, max: 60_000 },
++    ): Promise<void> {
++        let wait = delayMs.min;
++        for (let failures = 1; !ready(this.#current); failures++) {
++            try {
++                await this.refresh();
++                return;
++            } catch (err) {
++                onFailure(err, failures);
++                await delay(wait);
++                wait = Math.min(wait * 5, delayMs.max);
++            }
++        }
++    }
++
+     #generate(retries: number): Promise<YoutubeSession> {
+         const previous = this.#current;
+         // Without a bound, a generation that never settles would hold its
+diff --git a/src/main.ts b/src/main.ts
+index ef8fee1..72e3a88 100644
+--- a/src/main.ts
++++ b/src/main.ts
+@@ -3,7 +3,6 @@ import { companionRoutes, miscRoutes } from "./routes/index.ts";
+ import { Innertube, Platform } from "youtubei.js";
+ import { poTokenGenerate } from "./lib/jobs/potoken.ts";
+ import { USER_AGENT } from "bgutils";
+-import { retry } from "@std/async";
+ import type { HonoVariables } from "./lib/types/HonoVariables.ts";
+ import { parseArgs } from "@std/cli/parse-args";
+ import { existsSync } from "@std/fs/exists";
+@@ -120,15 +119,21 @@ if (!innertubeClientOauthEnabled) {
+     if (innertubeClientJobPoTokenEnabled) {
+         // Initialize tokenMinter in background to not block server startup
+         console.log("[INFO] Starting PO token generation in background...");
+-        retry(
+-            () => sessionRecovery.refresh(),
+-            { minTimeout: 1_000, maxTimeout: 60_000, multiplier: 5, jitter: 0 },
++        sessionRecovery.refreshUntil(
++            (session) => session.tokenMinter !== undefined,
++            (err, failures) => {
++                metrics?.potokenGenerationFailure.inc();
++                if (failures === 5) {
++                    console.error(
++                        "[ERROR] Failed to initialize PO token, still retrying:",
++                        err,
++                    );
++                    // Tests stop waiting here, as they did when startup gave up.
++                    tokenMinterReadyResolve?.();
++                }
++            },
+         ).then(() => {
+             tokenMinterReadyResolve?.();
+-        }).catch((err) => {
+-            console.error("[ERROR] Failed to initialize PO token:", err);
+-            metrics?.potokenGenerationFailure.inc();
+-            tokenMinterReadyResolve?.();
+         });
+     } else {
+         // If PO token is not enabled, resolve immediately
+diff --git a/src/tests/youtubeSessionRecovery_test.ts b/src/tests/youtubeSessionRecovery_test.ts
+index eb4f1cd..a3ebb11 100644
+--- a/src/tests/youtubeSessionRecovery_test.ts
++++ b/src/tests/youtubeSessionRecovery_test.ts
+@@ -572,6 +572,55 @@ Deno.test("requests keep using the current session during a scheduled refresh",
+     assertEquals(seen, [previous, replacement]);
+ });
+ 
++Deno.test("startup keeps generating until a session is ready", async () => {
++    const minted: YoutubeSession = {
++        ...session("new"),
++        tokenMinter: () => Promise.resolve("token"),
++    };
++    let generations = 0;
++    const recovery = new YoutubeSessionRecovery(
++        session("old"),
++        () =>
++            ++generations <= 7
++                ? Promise.reject(new Error("Failed to validate PO token"))
++                : Promise.resolve(minted),
++        options(),
++    );
++    const reported: number[] = [];
++    await recovery.refreshUntil(
++        (current) => current.tokenMinter !== undefined,
++        (_err, failures) => reported.push(failures),
++        { min: 0, max: 0 },
++    );
++    assertEquals(generations, 8);
++    assertEquals(reported, [1, 2, 3, 4, 5, 6, 7]);
++    assertEquals(recovery.current, minted);
++});
++
++Deno.test("startup stops generating once a scheduled refresh supplied a session", async () => {
++    const minted: YoutubeSession = {
++        ...session("new"),
++        tokenMinter: () => Promise.resolve("token"),
++    };
++    let generations = 0;
++    const recovery = new YoutubeSessionRecovery(
++        session("old"),
++        () =>
++            ++generations === 1
++                ? Promise.reject(new Error("Failed to validate PO token"))
++                : Promise.resolve(minted),
++        options(),
++    );
++    await recovery.refreshUntil(
++        (current) => current.tokenMinter !== undefined,
++        // The scheduled job succeeds while startup waits for its next attempt.
++        () => recovery.refresh(),
++        { min: 5, max: 5 },
++    );
++    assertEquals(generations, 2);
++    assertEquals(recovery.current, minted);
++});
++
+ Deno.test("unchanged availability failures do not cause repeated session generation", async () => {
+     let generations = 0;
+     let requests = 0;
+-- 
+2.56.1
+

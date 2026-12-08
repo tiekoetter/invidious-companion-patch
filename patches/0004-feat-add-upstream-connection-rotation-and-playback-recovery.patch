@@ -1,0 +1,1484 @@
+From 4e88be3ea987045bf6358a731366b4a10e0e01c6 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?L=C3=A9on=20Tiek=C3=B6tter?= <leon@tiekoetter.com>
+Date: Tue, 15 Sep 2026 23:43:00 +0200
+Subject: [PATCH] feat: add upstream connection rotation and playback recovery
+
+Add an optional lifetime for reusable upstream HTTP clients. When the
+configured lifetime expires, new requests use a fresh client while
+responses already using the retired client are allowed to finish before
+it is closed. A client can also be replaced on demand, with the same
+draining.
+
+This also allows connection rotation without Companion's proxy or IPv6
+block settings, which is useful when source-address rotation is handled
+transparently by the host network.
+
+Set networking.connection_rotation_ms, or
+NETWORKING_CONNECTION_ROTATION_MS, to a positive number of milliseconds
+to enable rotation. The default of 0 preserves the existing behavior.
+
+Also add optional bounded recovery on fresh connections for upstream 403s
+and connection failures. Playback retains the downstream response and resumes
+failed video chunks from the next undelivered byte. Recovery is disabled by
+default; configure networking.connection_recovery_attempts and
+networking.connection_recovery_timeout_ms to enable it.
+
+Keep upstream's dedicated HTTP client for every googlevideo request. Playback
+recovery attempts create their own client instead of rotating a pool, and the
+playback route retries its HEAD request itself because the fetch client cannot
+replace a caller-supplied client. Create the reusable client on first use. Wait
+for the first video bytes before sending response headers, so an unrecovered
+first chunk is reported as a 502 instead of a truncated body.
+
+Include cancellation, pool cleanup, range validation, and regression tests
+covering simulated failures and real HTTP connection replacement.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ config/config.example.toml           |  10 +
+ src/lib/helpers/config.ts            |  11 +
+ src/lib/helpers/getFetchClient.ts    | 264 +++++++++--
+ src/routes/videoPlaybackProxy.ts     | 342 ++++++++------
+ src/tests/connectionRotation_test.ts | 647 +++++++++++++++++++++++++++
+ 5 files changed, 1101 insertions(+), 173 deletions(-)
+ create mode 100644 src/tests/connectionRotation_test.ts
+
+diff --git a/config/config.example.toml b/config/config.example.toml
+index 54579df..fe7c358 100644
+--- a/config/config.example.toml
++++ b/config/config.example.toml
+@@ -42,6 +42,16 @@
+ # # This requires IPv6 setup: https://github.com/iv-org/invidious-companion/wiki/How-to-send-IPv6-requests-with-a-new-IPv6-address-for-each-request-on-a-server-with-a-whole-IPv6-range
+ # # Randomizes all bits after the block prefix (e.g., /32 randomizes bits 33-128)
+ # #ipv6_block = "2001:db8::/32" # env variable: NETWORKING_IPV6_BLOCK
++# # Maximum lifetime in milliseconds of a reusable upstream HTTP client.
++# # Existing responses are allowed to finish before the old client is closed.
++# # Video playback is unaffected: it uses a new client for every upstream request.
++# # Set to 0 to disable connection rotation.
++# connection_rotation_ms = 0 # env variable: NETWORKING_CONNECTION_ROTATION_MS
++# # Extra attempts on fresh connections after validation/playback failures.
++# # Set to 0 to disable failure recovery. Healthy connections remain reusable.
++# connection_recovery_attempts = 0 # env variable: NETWORKING_CONNECTION_RECOVERY_ATTEMPTS
++# # Recovery window after the first failure, including the remaining video chunk.
++# connection_recovery_timeout_ms = 10000 # env variable: NETWORKING_CONNECTION_RECOVERY_TIMEOUT_MS
+ 
+ # [networking.videoplayback]
+ # # Enable YouTube new video format UMP
+diff --git a/src/lib/helpers/config.ts b/src/lib/helpers/config.ts
+index 96b53b1..a4713b4 100644
+--- a/src/lib/helpers/config.ts
++++ b/src/lib/helpers/config.ts
+@@ -78,6 +78,17 @@ export const ConfigSchema = z.object({
+         ipv6_block: z.string().nullable().default(
+             Deno.env.get("NETWORKING_IPV6_BLOCK") || null,
+         ),
++        connection_rotation_ms: z.number().int().nonnegative().default(
++            Number(Deno.env.get("NETWORKING_CONNECTION_ROTATION_MS")) || 0,
++        ),
++        connection_recovery_attempts: z.number().int().nonnegative().default(
++            Number(Deno.env.get("NETWORKING_CONNECTION_RECOVERY_ATTEMPTS")) ||
++                0,
++        ),
++        connection_recovery_timeout_ms: z.number().int().positive().default(
++            Number(Deno.env.get("NETWORKING_CONNECTION_RECOVERY_TIMEOUT_MS")) ||
++                10_000,
++        ),
+         fetch: z.object({
+             timeout_ms: z.number().default(
+                 Number(Deno.env.get("NETWORKING_FETCH_TIMEOUT_MS")) || 30_000,
+diff --git a/src/lib/helpers/getFetchClient.ts b/src/lib/helpers/getFetchClient.ts
+index 21fa13a..673865e 100644
+--- a/src/lib/helpers/getFetchClient.ts
++++ b/src/lib/helpers/getFetchClient.ts
+@@ -8,14 +8,29 @@ type FetchInitParameterWithClient =
+     | RequestInit & { client: Deno.HttpClient };
+ type FetchReturn = ReturnType<typeof fetch>;
+ 
+-export const getFetchClient = (config: Config): {
++export type RotatingFetchClient = {
+     (
+         input: FetchInputParameter,
+         init?: FetchInitParameterWithClient,
+     ): FetchReturn;
+-} => {
++    rotate(): void;
++    close(): void;
++    retire(): void;
++};
++
++type ClientGeneration = {
++    client: Deno.HttpClient;
++    createdAt: number;
++    active: number;
++    retired: boolean;
++    closed: boolean;
++    controller: AbortController;
++};
++
++const createFetchClient = (config: Config): RotatingFetchClient => {
+     const proxyAddress = config.networking.proxy;
+     const ipv6Block = config.networking.ipv6_block;
++    const connectionRotationMs = config.networking.connection_rotation_ms;
+ 
+     const fetchMaxAttempts = config.networking.fetch?.retry?.times;
+     const fetchInitialDebounce = config.networking.fetch?.retry
+@@ -29,17 +44,66 @@ export const getFetchClient = (config: Config): {
+         jitter: 0,
+     };
+ 
+-    // If proxy or IPv6 rotation is configured, create a custom HTTP client
++    const createReusableClient = (): ClientGeneration => {
++        const clientOptions: Deno.CreateHttpClientOptions = {};
++        if (proxyAddress) {
++            clientOptions.proxy = { url: proxyAddress };
++        }
++
++        return {
++            client: Deno.createHttpClient(clientOptions),
++            createdAt: Date.now(),
++            active: 0,
++            retired: false,
++            closed: false,
++            controller: new AbortController(),
++        };
++    };
++
++    const closeGeneration = (generation: ClientGeneration) => {
++        if (!generation.closed) {
++            generation.closed = true;
++            generation.client.close();
++        }
++    };
++
++    const releaseGeneration = (generation: ClientGeneration) => {
++        generation.active--;
++        if (generation.retired && generation.active === 0) {
++            closeGeneration(generation);
++        }
++    };
++
++    // If proxy, IPv6 rotation, or connection rotation is configured, create a
++    // custom HTTP client.
+     // IPv6 rotation generates a unique localAddress for each request to help
+-    // avoid YouTube's "Please login" errors
+-    if (proxyAddress || ipv6Block) {
+-        // For proxy-only (no IPv6 rotation), reuse a single client. It is
++    // avoid YouTube's "Please login" errors.
++    const recoveryEnabled = config.networking.connection_recovery_attempts > 0;
++    if (
++        proxyAddress || ipv6Block || connectionRotationMs > 0 || recoveryEnabled
++    ) {
++        // Without Companion-managed IPv6 rotation, reuse an HTTP client. It is
+         // created on first use, so callers that always bring their own
+         // client (e.g. the videoplayback proxy) never allocate it.
+-        const useReusableClient = Boolean(proxyAddress && !ipv6Block);
+-        let reusableClient: Deno.HttpClient | undefined;
++        // If connection rotation is enabled, this generation is periodically
++        // retired for new requests while active responses are allowed to drain.
++        let useReusableClient = !ipv6Block;
++        let reusableClient: ClientGeneration | undefined;
+ 
+-        return async (
++        // New requests get a fresh client; responses still using the old one
++        // are allowed to finish before it is closed.
++        const retireReusableClient = () => {
++            if (reusableClient) {
++                const retiredClient = reusableClient;
++                reusableClient = undefined;
++                retiredClient.retired = true;
++                if (retiredClient.active === 0) {
++                    closeGeneration(retiredClient);
++                }
++            }
++        };
++
++        const fetchClient = async (
+             input: FetchInputParameter,
+             init?: FetchInitParameterWithClient,
+         ) => {
+@@ -50,12 +114,21 @@ export const getFetchClient = (config: Config): {
+             }
+ 
+             let client: Deno.HttpClient;
++            let generation: ClientGeneration | undefined;
+ 
+             if (useReusableClient) {
+-                reusableClient ??= Deno.createHttpClient({
+-                    proxy: { url: proxyAddress as string },
+-                });
+-                client = reusableClient;
++                if (
++                    reusableClient && connectionRotationMs > 0 &&
++                    Date.now() - reusableClient.createdAt >=
++                        connectionRotationMs
++                ) {
++                    retireReusableClient();
++                }
++
++                reusableClient ??= createReusableClient();
++                generation = reusableClient;
++                generation.active++;
++                client = generation.client;
+             } else {
+                 const clientOptions: Deno.CreateHttpClientOptions = {};
+                 if (proxyAddress) {
+@@ -67,27 +140,44 @@ export const getFetchClient = (config: Config): {
+                 client = Deno.createHttpClient(clientOptions);
+             }
+ 
+-            const fetchRes = await fetchShim(config, retryOptions, input, {
+-                client,
+-                headers: init?.headers,
+-                method: init?.method,
+-                body: init?.body,
+-                redirect: init?.redirect,
+-                signal: init?.signal,
+-            });
+-
+-            // If using a reusable client, return directly without closing
+-            if (useReusableClient) {
+-                return new Response(fetchRes.body, {
+-                    status: fetchRes.status,
+-                    headers: fetchRes.headers,
++            let fetchRes: Response;
++            try {
++                fetchRes = await fetchShim(config, retryOptions, input, {
++                    ...init,
++                    client,
++                    signal: generation
++                        ? AbortSignal.any([
++                            generation.controller.signal,
++                            ...(init?.signal ? [init.signal] : []),
++                        ])
++                        : init?.signal,
+                 });
++            } catch (err) {
++                if (generation) {
++                    releaseGeneration(generation);
++                } else {
++                    client.close();
++                }
++                throw err;
+             }
+ 
+-            // For per-request clients (IPv6 rotation), close after body is consumed
+             const originalBody = fetchRes.body;
++            let released = false;
++            const release = () => {
++                if (released) {
++                    return;
++                }
++                released = true;
++
++                if (generation) {
++                    releaseGeneration(generation);
++                } else {
++                    client.close();
++                }
++            };
++
+             if (!originalBody) {
+-                client.close();
++                release();
+                 return new Response(null, {
+                     status: fetchRes.status,
+                     headers: fetchRes.headers,
+@@ -97,17 +187,25 @@ export const getFetchClient = (config: Config): {
+             const reader = originalBody.getReader();
+             const wrappedBody = new ReadableStream({
+                 async pull(controller) {
+-                    const { done, value } = await reader.read();
+-                    if (done) {
+-                        controller.close();
+-                        client.close();
+-                        return;
++                    try {
++                        const { done, value } = await reader.read();
++                        if (done) {
++                            controller.close();
++                            release();
++                            return;
++                        }
++                        controller.enqueue(value);
++                    } catch (err) {
++                        release();
++                        controller.error(err);
+                     }
+-                    controller.enqueue(value);
+                 },
+-                cancel() {
+-                    reader.cancel();
+-                    client.close();
++                async cancel(reason) {
++                    try {
++                        await reader.cancel(reason);
++                    } finally {
++                        release();
++                    }
+                 },
+             });
+ 
+@@ -116,10 +214,96 @@ export const getFetchClient = (config: Config): {
+                 headers: fetchRes.headers,
+             });
+         };
++
++        return Object.assign(fetchClient, {
++            retire() {
++                useReusableClient = false;
++                retireReusableClient();
++            },
++            close() {
++                useReusableClient = false;
++                if (reusableClient) {
++                    reusableClient.retired = true;
++                    reusableClient.controller.abort();
++                    closeGeneration(reusableClient);
++                    reusableClient = undefined;
++                }
++            },
++            // The replacement is created by the next request that needs it.
++            rotate: retireReusableClient,
++        });
+     }
+ 
+-    return (input: FetchInputParameter, init?: FetchInitParameterWithClient) =>
+-        fetchShim(config, retryOptions, input, init);
++    return Object.assign(
++        (input: FetchInputParameter, init?: FetchInitParameterWithClient) =>
++            fetchShim(config, retryOptions, input, init),
++        { rotate() {}, close() {}, retire() {} },
++    );
++};
++
++export const getFetchClient = (config: Config): RotatingFetchClient => {
++    const fetchClient = createFetchClient(config);
++    const maxRetries = config.networking.connection_recovery_attempts;
++
++    return Object.assign(async (
++        input: FetchInputParameter,
++        init?: FetchInitParameterWithClient,
++    ): Promise<Response> => {
++        const method = init?.method ??
++            (input instanceof Request ? input.method : "GET");
++        // A caller-supplied client cannot be replaced here, so its owner is
++        // responsible for retrying on a fresh connection.
++        const callerOwnsClient = Boolean(
++            init && "client" in init && init.client,
++        );
++        if (
++            !maxRetries || callerOwnsClient ||
++            !["GET", "HEAD"].includes(method.toUpperCase())
++        ) {
++            return await fetchClient(input, init);
++        }
++
++        const callerSignal = init?.signal ??
++            (input instanceof Request ? input.signal : undefined);
++        let recoverySignal: AbortSignal | undefined;
++        for (let attempt = 0;; attempt++) {
++            const signal = AbortSignal.any([
++                ...(callerSignal ? [callerSignal] : []),
++                ...(recoverySignal ? [recoverySignal] : []),
++            ]);
++            signal.throwIfAborted();
++            try {
++                const response = await fetchClient(input, { ...init, signal });
++                if (response.status !== 403) {
++                    return response;
++                }
++                await response.body?.cancel();
++                fetchClient.rotate();
++                if (attempt >= maxRetries) {
++                    return new Response(null, {
++                        status: 403,
++                        headers: response.headers,
++                    });
++                }
++            } catch (err) {
++                signal.throwIfAborted();
++                fetchClient.rotate();
++                if (attempt >= maxRetries) {
++                    throw err;
++                }
++            }
++            recoverySignal ??= AbortSignal.timeout(
++                config.networking.connection_recovery_timeout_ms,
++            );
++            console.warn(
++                "[WARN] Retrying upstream request on a fresh connection",
++            );
++        }
++    }, {
++        rotate: fetchClient.rotate,
++        close: fetchClient.close,
++        retire: fetchClient.retire,
++    });
+ };
+ 
+ function fetchShim(
+diff --git a/src/routes/videoPlaybackProxy.ts b/src/routes/videoPlaybackProxy.ts
+index 56b4bf7..0d96a90 100644
+--- a/src/routes/videoPlaybackProxy.ts
++++ b/src/routes/videoPlaybackProxy.ts
+@@ -2,8 +2,8 @@ import { Hono } from "hono";
+ import { HTTPException } from "hono/http-exception";
+ import { encodeRFC5987ValueChars } from "../lib/helpers/encodeRFC5987ValueChars.ts";
+ import { decryptQuery } from "../lib/helpers/encryptQuery.ts";
+-import { StreamingApi } from "hono/utils/stream";
+ import { generateRandomIPv6 } from "../lib/helpers/ipv6Rotation.ts";
++import type { HonoVariables } from "../lib/types/HonoVariables.ts";
+ 
+ let getFetchClientLocation = "getFetchClient";
+ if (Deno.env.get("GET_FETCH_CLIENT_LOCATION")) {
+@@ -18,7 +18,7 @@ if (Deno.env.get("GET_FETCH_CLIENT_LOCATION")) {
+ }
+ const { getFetchClient } = await import(getFetchClientLocation);
+ 
+-const videoPlaybackProxy = new Hono();
++const videoPlaybackProxy = new Hono<{ Variables: HonoVariables }>();
+ 
+ videoPlaybackProxy.options("/", () => {
+     const headersForResponse: Record<string, string> = {
+@@ -145,6 +145,53 @@ videoPlaybackProxy.get("/", async (c) => {
+             headers: { "access-control-allow-origin": "*" },
+         });
+ 
++    const maxRetries = config.networking.connection_recovery_attempts;
++    const playbackController = new AbortController();
++    const playbackSignal = AbortSignal.any([
++        c.req.raw.signal,
++        playbackController.signal,
++    ]);
++
++    // Recovery attempts need a fresh client as well, so they are made here:
++    // the fetch client cannot replace a client that its caller supplied.
++    const fetchHead = async (url: string): Promise<Response> => {
++        let recoverySignal: AbortSignal | undefined;
++        for (let attempt = 0;; attempt++) {
++            const signal = AbortSignal.any([
++                playbackSignal,
++                ...(recoverySignal ? [recoverySignal] : []),
++            ]);
++            signal.throwIfAborted();
++            const httpClient = newHttpClient();
++            try {
++                const response: Response = await fetchClient(url, {
++                    method: "HEAD",
++                    headers: headersToSend,
++                    redirect: "manual",
++                    client: httpClient,
++                    signal,
++                });
++                if (response.status !== 403 || attempt >= maxRetries) {
++                    return response;
++                }
++                await response.body?.cancel();
++            } catch (err) {
++                signal.throwIfAborted();
++                if (attempt >= maxRetries) {
++                    throw err;
++                }
++            } finally {
++                httpClient.close();
++            }
++            recoverySignal ??= AbortSignal.timeout(
++                config.networking.connection_recovery_timeout_ms,
++            );
++            console.warn(
++                "[WARN] Retrying upstream request on a fresh connection",
++            );
++        }
++    };
++
+     let headResponse: Response | undefined;
+     let location = `https://${host}/videoplayback?${queryParams.toString()}`;
+ 
+@@ -152,23 +199,19 @@ videoPlaybackProxy.get("/", async (c) => {
+     // A maximum of 5 redirections is defined in the note of the section 7.3
+     // of this RFC, that's why `i < 5`
+     for (let i = 0; i < 5; i++) {
+-        const httpClient = newHttpClient();
+         let googlevideoResponse: Response;
+         try {
+-            googlevideoResponse = await fetchClient(location, {
+-                method: "HEAD",
+-                headers: headersToSend,
+-                redirect: "manual",
+-                client: httpClient,
+-            });
++            googlevideoResponse = await fetchHead(location);
+         } catch (err) {
+-            console.error("[ERROR] googlevideo HEAD request failed:", err);
++            // The client going away is not an error: don't log it.
++            if (!playbackSignal.aborted) {
++                console.error("[ERROR] googlevideo HEAD request failed:", err);
++            }
+             return upstreamError(502, "googlevideo HEAD request failed");
+-        } finally {
+-            httpClient.close();
+         }
+-        if (googlevideoResponse.status == 403) {
+-            return new Response(googlevideoResponse.body, {
++        if (googlevideoResponse.status >= 400) {
++            await googlevideoResponse.body?.cancel();
++            return new Response(null, {
+                 status: googlevideoResponse.status,
+                 statusText: googlevideoResponse.statusText,
+                 headers: { "access-control-allow-origin": "*" },
+@@ -192,86 +235,13 @@ videoPlaybackProxy.get("/", async (c) => {
+     // =================== REQUEST CHUNKING =======================
+     // if the requested response is larger than the chunkSize, break up the response
+     // into chunks and stream the response back to the client to avoid rate limiting
+-    const { readable, writable } = new TransformStream();
+-    const stream = new StreamingApi(writable, readable);
+-    // Hono only cancels upstream bodies that are already piped. A chunk still
+-    // waiting for its response headers or first bytes would otherwise linger
+-    // after a client abort until data or the fetch timeout, so abort the
+-    // chunk fetches themselves (which also aborts their bodies).
+-    const clientAbort = new AbortController();
+-    stream.onAbort(() => clientAbort.abort());
+-    const fetchChunk = async (start: number, end: number) => {
+-        const googleVideoUrl = new URL(location);
+-        googleVideoUrl.searchParams.set("range", `${start}-${end}`);
+-        const httpClient = newHttpClient();
+-        try {
+-            const postResponse: Response = await fetchClient(googleVideoUrl, {
+-                method: "POST",
+-                body: new Uint8Array([0x78, 0]), // protobuf: { 15: 0 } (no idea what it means but this is what YouTube uses),
+-                headers: headersToSend,
+-                client: httpClient,
+-                // combined with a fresh timeout per attempt in getFetchClient
+-                signal: clientAbort.signal,
+-            });
+-            if (postResponse.status !== 200 || !postResponse.body) {
+-                await postResponse.body?.cancel();
+-                throw new Error(
+-                    `Non-200 response from google servers: ${postResponse.status}`,
+-                );
+-            }
+-            // A 200 only means the headers arrived. Wait for the first body
+-            // bytes too, so a connection dropped right after the headers
+-            // still turns into an error before the response head is sent.
+-            const reader = postResponse.body.getReader();
+-            let firstBytes: Uint8Array | undefined;
+-            try {
+-                while (!firstBytes) {
+-                    const { done, value } = await reader.read();
+-                    if (done) {
+-                        throw new Error(
+-                            "googlevideo closed the response before sending any data",
+-                        );
+-                    }
+-                    if (value.byteLength > 0) firstBytes = value;
+-                }
+-            } catch (err) {
+-                reader.cancel().catch(() => {});
+-                throw err;
+-            }
+-            const body = new ReadableStream<Uint8Array>({
+-                start(controller) {
+-                    controller.enqueue(firstBytes);
+-                },
+-                async pull(controller) {
+-                    const { done, value } = await reader.read();
+-                    if (done) controller.close();
+-                    else controller.enqueue(value);
+-                },
+-                cancel(reason) {
+-                    return reader.cancel(reason);
+-                },
+-            });
+-            return { body, httpClient };
+-        } catch (err) {
+-            httpClient.close();
+-            throw err;
+-        }
+-    };
+-    const pipeChunk = async (
+-        chunk: {
+-            body: ReadableStream<Uint8Array>;
+-            httpClient: Deno.HttpClient;
+-        },
+-    ) => {
+-        try {
+-            await stream.pipe(chunk.body);
+-        } finally {
+-            chunk.httpClient.close();
+-        }
+-    };
+-
+-    const chunkSize =
+-        config.networking.videoplayback.video_fetch_chunk_size_mb * 1_000_000;
++    const chunkSize = Math.max(
++        1,
++        Math.floor(
++            config.networking.videoplayback.video_fetch_chunk_size_mb *
++                1_000_000,
++        ),
++    );
+     const totalBytes = Number(
+         headResponse.headers.get("Content-Length") || "0",
+     );
+@@ -280,52 +250,158 @@ videoPlaybackProxy.get("/", async (c) => {
+     const wholeRequestStartByte = Number(firstByte || "0");
+     const wholeRequestEndByte = wholeRequestStartByte + Number(totalBytes) - 1;
+ 
+-    const chunkRanges: [number, number][] = [];
+-    for (
+-        let startByte = wholeRequestStartByte;
+-        // the end byte is inclusive: `<=` keeps the last byte of the range
+-        // (e.g. `bytes=0-0`, or a range one byte longer than a chunk)
+-        startByte <= wholeRequestEndByte;
+-        startByte += chunkSize
+-    ) {
+-        // i.e.
+-        // 0 - 4_999_999, then
+-        // 5_000_000 - 9_999_999, then
+-        // 10_000_000 - 14_999_999
+-        let endByte = startByte + chunkSize - 1;
+-        if (endByte > wholeRequestEndByte) {
+-            endByte = wholeRequestEndByte;
++    const readChunks = async function* () {
++        for (
++            let start = wholeRequestStartByte;
++            // the end byte is inclusive: `<=` keeps the last byte of the range
++            // (e.g. `bytes=0-0`, or a range one byte longer than a chunk)
++            start <= wholeRequestEndByte;
++            start += chunkSize
++        ) {
++            // i.e.
++            // 0 - 4_999_999, then
++            // 5_000_000 - 9_999_999, then
++            // 10_000_000 - 14_999_999
++            const end = Math.min(start + chunkSize - 1, wholeRequestEndByte);
++            let offset = start;
++            let retries = 0;
++            let recoverySignal: AbortSignal | undefined;
++            while (offset <= end) {
++                // Aborting the fetch itself also covers a chunk that is still
++                // waiting for its response headers or first bytes.
++                const signal = AbortSignal.any([
++                    playbackSignal,
++                    ...(recoverySignal ? [recoverySignal] : []),
++                ]);
++                signal.throwIfAborted();
++                let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
++                let retryable = true;
++                const httpClient = newHttpClient();
++                try {
++                    const googleVideoUrl = new URL(location);
++                    googleVideoUrl.searchParams.set(
++                        "range",
++                        `${offset}-${end}`,
++                    );
++                    const response: Response = await fetchClient(
++                        googleVideoUrl,
++                        {
++                            method: "POST",
++                            body: new Uint8Array([0x78, 0]), // protobuf: { 15: 0 } (no idea what it means but this is what YouTube uses),
++                            headers: headersToSend,
++                            client: httpClient,
++                            // combined with a fresh timeout per attempt in getFetchClient
++                            signal,
++                        },
++                    );
++                    if (response.status !== 200 && response.status !== 206) {
++                        retryable = response.status === 403;
++                        await response.body?.cancel();
++                        throw new Error(
++                            `Upstream video status ${response.status}`,
++                        );
++                    }
++                    const contentRange = response.headers.get("content-range");
++                    if (
++                        contentRange &&
++                        !contentRange.startsWith(`bytes ${offset}-`)
++                    ) {
++                        retryable = false;
++                        await response.body?.cancel();
++                        throw new Error(
++                            "Upstream returned a different byte range",
++                        );
++                    }
++                    reader = response.body?.getReader();
++                    if (!reader) {
++                        throw new Error("Upstream video body is missing");
++                    }
++                    while (offset <= end) {
++                        const { done, value } = await reader.read();
++                        if (done) {
++                            throw new Error("Upstream video body ended early");
++                        }
++                        if (value.byteLength === 0) {
++                            continue;
++                        }
++                        if (value.byteLength > end - offset + 1) {
++                            retryable = false;
++                            throw new Error(
++                                "Upstream video body exceeds its range",
++                            );
++                        }
++                        yield value;
++                        offset += value.byteLength;
++                    }
++                } catch (err) {
++                    signal.throwIfAborted();
++                    if (!retryable || retries++ >= maxRetries) {
++                        throw err;
++                    }
++                    recoverySignal ??= AbortSignal.timeout(
++                        config.networking.connection_recovery_timeout_ms,
++                    );
++                    console.warn(
++                        "[WARN] Resuming upstream video on a fresh connection",
++                    );
++                } finally {
++                    if (reader) {
++                        await reader.cancel().catch(() => undefined);
++                        reader.releaseLock();
++                    }
++                    httpClient.close();
++                }
++            }
+         }
+-        chunkRanges.push([startByte, endByte]);
+-    }
++    };
++    const chunks = readChunks();
+ 
+-    // Wait for googlevideo to answer the first chunk before committing to a
++    // Wait for googlevideo to send the first bytes before committing to a
+     // 200/206 head: once the head is sent, an upstream failure can only show
+     // up as a truncated body, which players do not retry properly.
+-    let firstChunk: Awaited<ReturnType<typeof fetchChunk>> | undefined;
+-    if (chunkRanges.length > 0) {
+-        try {
+-            firstChunk = await fetchChunk(...chunkRanges[0]);
+-        } catch (err) {
++    let firstChunk: IteratorResult<Uint8Array, void>;
++    try {
++        firstChunk = await chunks.next();
++    } catch (err) {
++        if (!playbackSignal.aborted) {
+             console.error("[ERROR] googlevideo POST request failed:", err);
+-            return upstreamError(502, "googlevideo POST request failed");
+         }
++        return upstreamError(502, "googlevideo POST request failed");
+     }
+ 
+-    (async () => {
+-        if (firstChunk) await pipeChunk(firstChunk);
+-        for (const [startByte, endByte] of chunkRanges.slice(1)) {
+-            if (stream.aborted) return;
+-            await pipeChunk(await fetchChunk(startByte, endByte));
+-        }
+-        await stream.close();
+-    })().catch((err) => {
+-        // The client cancelling the response (e.g. the player switching
+-        // quality) is not an error: don't log it.
+-        if (err !== undefined && !stream.aborted) {
+-            console.error("[ERROR] googlevideo chunk streaming failed:", err);
+-        }
+-        stream.abort();
++    const responseBody = new ReadableStream<Uint8Array>({
++        start(controller) {
++            if (firstChunk.done) {
++                controller.close();
++            } else {
++                controller.enqueue(firstChunk.value);
++            }
++        },
++        async pull(controller) {
++            try {
++                const { done, value } = await chunks.next();
++                if (done) {
++                    controller.close();
++                } else {
++                    controller.enqueue(value);
++                }
++            } catch (err) {
++                // The client cancelling the response (e.g. the player switching
++                // quality) is not an error: don't log it.
++                if (!playbackSignal.aborted) {
++                    console.error(
++                        "[ERROR] googlevideo chunk streaming failed:",
++                        err,
++                    );
++                }
++                playbackController.abort(err);
++                controller.error(err);
++            }
++        },
++        async cancel(reason) {
++            playbackController.abort(reason);
++            await chunks.return();
++        },
+     });
+     // =================== REQUEST CHUNKING =======================
+ 
+@@ -372,7 +448,7 @@ videoPlaybackProxy.get("/", async (c) => {
+         }
+     }
+ 
+-    return new Response(stream.responseReadable, {
++    return new Response(responseBody, {
+         status: responseStatus,
+         statusText: headResponse.statusText,
+         headers: headersForResponse,
+diff --git a/src/tests/connectionRotation_test.ts b/src/tests/connectionRotation_test.ts
+new file mode 100644
+index 0000000..30fb6b8
+--- /dev/null
++++ b/src/tests/connectionRotation_test.ts
+@@ -0,0 +1,647 @@
++import { assertEquals, assertRejects } from "./deps.ts";
++import { Hono } from "hono";
++import type { HonoVariables } from "../lib/types/HonoVariables.ts";
++import { ConfigSchema } from "../lib/helpers/config.ts";
++import { getFetchClient } from "../lib/helpers/getFetchClient.ts";
++import videoPlaybackProxy from "../routes/videoPlaybackProxy.ts";
++
++function recoveryConfig(attempts = 2, timeout = 10_000) {
++    return ConfigSchema.parse({
++        server: { secret_key: "testSecretKey123" },
++        networking: {
++            connection_recovery_attempts: attempts,
++            connection_recovery_timeout_ms: timeout,
++        },
++    });
++}
++
++type ClientState = { client: Deno.HttpClient; closes: number };
++
++async function withNetworkMock(
++    fetchImpl: typeof fetch,
++    run: (clients: ClientState[]) => Promise<void>,
++) {
++    const originalFetch = globalThis.fetch;
++    const originalCreateClient = Deno.createHttpClient;
++    const clients: ClientState[] = [];
++    try {
++        Deno.createHttpClient = () => {
++            const state: ClientState = {
++                client: {
++                    close() {
++                        state.closes++;
++                    },
++                } as Deno.HttpClient,
++                closes: 0,
++            };
++            clients.push(state);
++            return state.client;
++        };
++        globalThis.fetch = fetchImpl;
++        await run(clients);
++    } finally {
++        globalThis.fetch = originalFetch;
++        Deno.createHttpClient = originalCreateClient;
++    }
++}
++
++function requestPlayback(config = recoveryConfig(), init?: RequestInit) {
++    const app = new Hono<{ Variables: HonoVariables }>();
++    app.use("*", async (context, next) => {
++        context.set("config", config);
++        await next();
++    });
++    app.route("/", videoPlaybackProxy);
++    return app.request(
++        "http://localhost/?host=rr1.googlevideo.com&c=WEB&expire=9999999999",
++        init,
++    );
++}
++
++Deno.test("connection recovery replaces a 403 pool and reuses a healthy pool", async () => {
++    const config = ConfigSchema.parse({
++        server: { secret_key: "testSecretKey123" },
++        networking: { connection_recovery_attempts: 2 },
++    });
++    const originalFetch = globalThis.fetch;
++    const originalCreateClient = Deno.createHttpClient;
++    const clients: { closed: boolean }[] = [];
++    const usedClients: Deno.HttpClient[] = [];
++    try {
++        Deno.createHttpClient = () => {
++            const state = { closed: false };
++            clients.push(state);
++            return {
++                close() {
++                    state.closed = true;
++                },
++            } as Deno.HttpClient;
++        };
++        globalThis.fetch = (_input, init) => {
++            usedClients.push((init as { client: Deno.HttpClient }).client);
++            return Promise.resolve(
++                new Response(null, {
++                    status: usedClients.length === 1 ? 403 : 200,
++                }),
++            );
++        };
++        const fetchClient = getFetchClient(config);
++        assertEquals(
++            (await fetchClient("https://example.com", { method: "HEAD" }))
++                .status,
++            200,
++        );
++        assertEquals(
++            (await fetchClient("https://example.com", { method: "HEAD" }))
++                .status,
++            200,
++        );
++        assertEquals(clients.length, 2);
++        assertEquals(clients[0].closed, true);
++        assertEquals(clients[1].closed, false);
++        assertEquals(usedClients[1], usedClients[2]);
++    } finally {
++        globalThis.fetch = originalFetch;
++        Deno.createHttpClient = originalCreateClient;
++    }
++});
++
++Deno.test("connection recovery is disabled by default", async () => {
++    let calls = 0;
++    await withNetworkMock(() => {
++        calls++;
++        return Promise.resolve(new Response(null, { status: 403 }));
++    }, async (clients) => {
++        const fetchClient = getFetchClient(recoveryConfig(0));
++        assertEquals((await fetchClient("https://example.com")).status, 403);
++        assertEquals(calls, 1);
++        assertEquals(clients.length, 0);
++    });
++});
++
++Deno.test("connection recovery stops at the retry limit", async () => {
++    let calls = 0;
++    await withNetworkMock(() => {
++        calls++;
++        return Promise.resolve(new Response(null, { status: 403 }));
++    }, async (clients) => {
++        const fetchClient = getFetchClient(recoveryConfig());
++        assertEquals((await fetchClient("https://example.com")).status, 403);
++        assertEquals(calls, 3);
++        fetchClient.close();
++        assertEquals(clients.every((client) => client.closes === 1), true);
++    });
++});
++
++Deno.test("connection recovery respects its deadline", async () => {
++    let calls = 0;
++    await withNetworkMock((_input, init) => {
++        if (++calls === 1) {
++            return Promise.resolve(new Response(null, { status: 403 }));
++        }
++        return new Promise((_resolve, reject) => {
++            init!.signal!.addEventListener("abort", () => {
++                reject(init!.signal!.reason);
++            }, { once: true });
++        });
++    }, async () => {
++        const fetchClient = getFetchClient(recoveryConfig(2, 5));
++        await assertRejects(
++            () => fetchClient("https://example.com"),
++            DOMException,
++        );
++        fetchClient.close();
++        assertEquals(calls, 2);
++    });
++});
++
++Deno.test("timed and forced connection rotation both drain old responses", async () => {
++    const originalNow = Date.now;
++    let now = 0;
++    const signals: AbortSignal[] = [];
++    await withNetworkMock((_input, init) => {
++        signals.push(init!.signal!);
++        return Promise.resolve(new Response(new Uint8Array([1])));
++    }, async (clients) => {
++        try {
++            Date.now = () => now;
++            const config = recoveryConfig();
++            config.networking.connection_rotation_ms = 10;
++            const fetchClient = getFetchClient(config);
++            const first = await fetchClient("https://example.com");
++            now = 11;
++            const second = await fetchClient("https://example.com");
++            assertEquals(clients[0].closes, 0);
++            assertEquals(signals[0].aborted, false);
++            await first.body!.cancel();
++            assertEquals(clients[0].closes, 1);
++            fetchClient.rotate();
++            assertEquals(signals[1].aborted, false);
++            assertEquals(clients[1].closes, 0);
++            await second.body!.cancel();
++            assertEquals(clients[1].closes, 1);
++            fetchClient.close();
++        } finally {
++            Date.now = originalNow;
++        }
++    });
++});
++
++Deno.test("playback resumes a truncated chunk from the next undelivered byte", async () => {
++    const ranges: string[] = [];
++    await withNetworkMock((input, init) => {
++        if (init?.method === "HEAD") {
++            return Promise.resolve(
++                new Response(null, {
++                    headers: { "content-length": "4" },
++                }),
++            );
++        }
++        ranges.push(new URL(String(input)).searchParams.get("range")!);
++        return Promise.resolve(
++            new Response(
++                ranges.length === 1
++                    ? new Uint8Array([1, 2])
++                    : new Uint8Array([3, 4]),
++            ),
++        );
++    }, async (clients) => {
++        const response = await requestPlayback();
++        assertEquals(response.status, 200);
++        assertEquals(
++            new Uint8Array(await response.arrayBuffer()),
++            new Uint8Array([1, 2, 3, 4]),
++        );
++        assertEquals(ranges, ["0-3", "2-3"]);
++        assertEquals(clients.length, 3);
++        assertEquals(clients.every((client) => client.closes === 1), true);
++    });
++});
++
++Deno.test("playback handles multiple chunks and a final single byte", async () => {
++    const ranges: string[] = [];
++    await withNetworkMock((input, init) => {
++        if (init?.method === "HEAD") {
++            return Promise.resolve(
++                new Response(null, {
++                    headers: { "content-length": "5" },
++                }),
++            );
++        }
++        const range = new URL(String(input)).searchParams.get("range")!;
++        ranges.push(range);
++        const [start, end] = range.split("-").map(Number);
++        return Promise.resolve(
++            new Response(
++                new Uint8Array(
++                    Array.from(
++                        { length: end - start + 1 },
++                        (_, index) => start + index,
++                    ),
++                ),
++            ),
++        );
++    }, async () => {
++        const config = recoveryConfig();
++        config.networking.videoplayback.video_fetch_chunk_size_mb = 0.000002;
++        const response = await requestPlayback(config);
++        assertEquals(
++            new Uint8Array(await response.arrayBuffer()),
++            new Uint8Array([0, 1, 2, 3, 4]),
++        );
++        assertEquals(ranges, ["0-1", "2-3", "4-4"]);
++    });
++});
++
++Deno.test("playback preserves a requested range across recovery", async () => {
++    const ranges: string[] = [];
++    await withNetworkMock((input, init) => {
++        if (init?.method === "HEAD") {
++            return Promise.resolve(
++                new Response(null, {
++                    headers: { "content-length": "4" },
++                }),
++            );
++        }
++        ranges.push(new URL(String(input)).searchParams.get("range")!);
++        return Promise.resolve(
++            new Response(
++                ranges.length === 1
++                    ? new Uint8Array([5, 6])
++                    : new Uint8Array([7, 8]),
++            ),
++        );
++    }, async () => {
++        const response = await requestPlayback(recoveryConfig(), {
++            headers: { range: "bytes=5-8" },
++        });
++        assertEquals(response.status, 206);
++        assertEquals(
++            new Uint8Array(await response.arrayBuffer()),
++            new Uint8Array([5, 6, 7, 8]),
++        );
++        assertEquals(ranges, ["5-8", "7-8"]);
++    });
++});
++
++Deno.test("playback stops retrying a persistent chunk 403", async () => {
++    let posts = 0;
++    await withNetworkMock((_input, init) => {
++        if (init?.method === "HEAD") {
++            return Promise.resolve(
++                new Response(null, {
++                    headers: { "content-length": "4" },
++                }),
++            );
++        }
++        return Promise.resolve(
++            ++posts === 1
++                ? new Response(new Uint8Array([1, 2]))
++                : new Response(null, { status: 403 }),
++        );
++    }, async (clients) => {
++        const config = recoveryConfig();
++        config.networking.videoplayback.video_fetch_chunk_size_mb = 0.000002;
++        const response = await requestPlayback(config);
++        assertEquals(response.status, 200);
++        await assertRejects(
++            () => response.arrayBuffer(),
++            Error,
++            "Upstream video status 403",
++        );
++        assertEquals(posts, 4);
++        assertEquals(clients.every((client) => client.closes === 1), true);
++    });
++});
++
++Deno.test("playback reports an unrecovered first chunk as 502 before sending headers", async () => {
++    let posts = 0;
++    await withNetworkMock((_input, init) => {
++        if (init?.method === "HEAD") {
++            return Promise.resolve(
++                new Response(null, {
++                    headers: { "content-length": "4" },
++                }),
++            );
++        }
++        posts++;
++        return Promise.resolve(new Response(null, { status: 403 }));
++    }, async (clients) => {
++        const response = await requestPlayback();
++        assertEquals(response.status, 502);
++        assertEquals(response.headers.get("access-control-allow-origin"), "*");
++        await response.body?.cancel();
++        assertEquals(posts, 3);
++        assertEquals(clients.every((client) => client.closes === 1), true);
++    });
++});
++
++Deno.test("playback cancellation aborts pending recovery and closes its clients", async () => {
++    const started = Promise.withResolvers<void>();
++    let signal: AbortSignal | undefined;
++    let posts = 0;
++    await withNetworkMock((_input, init) => {
++        if (init?.method === "HEAD") {
++            return Promise.resolve(
++                new Response(null, {
++                    headers: { "content-length": "4" },
++                }),
++            );
++        }
++        if (++posts === 1) {
++            return Promise.resolve(new Response(new Uint8Array([1, 2])));
++        }
++        signal = init!.signal!;
++        started.resolve();
++        return new Promise((_resolve, reject) => {
++            signal!.addEventListener("abort", () => reject(signal!.reason), {
++                once: true,
++            });
++        });
++    }, async (clients) => {
++        const response = await requestPlayback();
++        const reader = response.body!.getReader();
++        assertEquals((await reader.read()).value, new Uint8Array([1, 2]));
++        const pending = reader.read();
++        await started.promise;
++        await reader.cancel();
++        assertEquals((await pending).done, true);
++        assertEquals(signal!.aborted, true);
++        assertEquals(clients.every((client) => client.closes === 1), true);
++    });
++});
++
++Deno.test("playback aborts a pending first chunk when the client disconnects", async () => {
++    const started = Promise.withResolvers<void>();
++    const downstream = new AbortController();
++    let signal: AbortSignal | undefined;
++    await withNetworkMock((_input, init) => {
++        if (init?.method === "HEAD") {
++            return Promise.resolve(
++                new Response(null, {
++                    headers: { "content-length": "4" },
++                }),
++            );
++        }
++        signal = init!.signal!;
++        started.resolve();
++        return new Promise((_resolve, reject) => {
++            signal!.addEventListener("abort", () => reject(signal!.reason), {
++                once: true,
++            });
++        });
++    }, async (clients) => {
++        const pending = requestPlayback(recoveryConfig(), {
++            signal: downstream.signal,
++        });
++        await started.promise;
++        downstream.abort();
++        await (await pending).body?.cancel();
++        assertEquals(signal!.aborted, true);
++        assertEquals(clients.every((client) => client.closes === 1), true);
++    });
++});
++
++Deno.test("playback keeps its response open across a chunk 403", async () => {
++    const config = ConfigSchema.parse({
++        server: { secret_key: "testSecretKey123" },
++        networking: { connection_recovery_attempts: 2 },
++    });
++    const originalFetch = globalThis.fetch;
++    const ranges: string[] = [];
++    try {
++        globalThis.fetch = (input, init) => {
++            if (init?.method === "HEAD") {
++                return Promise.resolve(
++                    new Response(null, {
++                        headers: { "content-length": "4" },
++                    }),
++                );
++            }
++            ranges.push(new URL(String(input)).searchParams.get("range")!);
++            return Promise.resolve(
++                ranges.length === 1
++                    ? new Response(null, { status: 403 })
++                    : new Response(new Uint8Array([1, 2, 3, 4])),
++            );
++        };
++        const app = new Hono<{ Variables: HonoVariables }>();
++        app.use("*", async (context, next) => {
++            context.set("config", config);
++            await next();
++        });
++        app.route("/", videoPlaybackProxy);
++        const response = await app.request(
++            "http://localhost/?host=rr1.googlevideo.com&c=WEB&expire=9999999999",
++        );
++        assertEquals(response.status, 200);
++        assertEquals(
++            new Uint8Array(await response.arrayBuffer()),
++            new Uint8Array([1, 2, 3, 4]),
++        );
++        assertEquals(ranges, ["0-3", "0-3"]);
++    } finally {
++        globalThis.fetch = originalFetch;
++    }
++});
++
++Deno.test("playback resumes after an upstream body read error", async () => {
++    const ranges: string[] = [];
++    await withNetworkMock((input, init) => {
++        if (init?.method === "HEAD") {
++            return Promise.resolve(
++                new Response(null, {
++                    headers: { "content-length": "4" },
++                }),
++            );
++        }
++        ranges.push(new URL(String(input)).searchParams.get("range")!);
++        let pulls = 0;
++        return Promise.resolve(
++            new Response(
++                ranges.length === 1
++                    ? new ReadableStream<Uint8Array>({
++                        pull(controller) {
++                            if (pulls++ === 0) {
++                                controller.enqueue(new Uint8Array([1, 2]));
++                            } else {
++                                controller.error(new Error("Connection reset"));
++                            }
++                        },
++                    }, { highWaterMark: 0 })
++                    : new Uint8Array([3, 4]),
++            ),
++        );
++    }, async () => {
++        const response = await requestPlayback();
++        assertEquals(
++            new Uint8Array(await response.arrayBuffer()),
++            new Uint8Array([1, 2, 3, 4]),
++        );
++        assertEquals(ranges, ["0-3", "2-3"]);
++    });
++});
++
++Deno.test("playback recovery has a deadline while reconnecting", async () => {
++    let posts = 0;
++    await withNetworkMock((_input, init) => {
++        if (init?.method === "HEAD") {
++            return Promise.resolve(
++                new Response(null, {
++                    headers: { "content-length": "4" },
++                }),
++            );
++        }
++        if (++posts === 1) {
++            return Promise.resolve(new Response(new Uint8Array([1, 2])));
++        }
++        return new Promise((_resolve, reject) => {
++            init!.signal!.addEventListener("abort", () => {
++                reject(init!.signal!.reason);
++            }, { once: true });
++        });
++    }, async (clients) => {
++        const response = await requestPlayback(recoveryConfig(2, 5));
++        await assertRejects(() => response.arrayBuffer(), DOMException);
++        assertEquals(posts, 2);
++        assertEquals(clients.every((client) => client.closes === 1), true);
++    });
++});
++
++Deno.test("playback recovers its HEAD request before sending downstream headers", async () => {
++    let heads = 0;
++    await withNetworkMock((_input, init) => {
++        if (init?.method === "HEAD") {
++            return Promise.resolve(
++                ++heads === 1
++                    ? new Response(null, { status: 403 })
++                    : new Response(null, {
++                        headers: { "content-length": "1" },
++                    }),
++            );
++        }
++        return Promise.resolve(new Response(new Uint8Array([7])));
++    }, async () => {
++        const response = await requestPlayback();
++        assertEquals(response.status, 200);
++        assertEquals(
++            new Uint8Array(await response.arrayBuffer()),
++            new Uint8Array([7]),
++        );
++        assertEquals(heads, 2);
++    });
++});
++
++Deno.test("playback reports exhausted pre-header connection failures as 502", async () => {
++    let calls = 0;
++    await withNetworkMock(() => {
++        calls++;
++        return Promise.reject(new TypeError("Connection refused"));
++    }, async (clients) => {
++        const response = await requestPlayback();
++        assertEquals(response.status, 502);
++        assertEquals(calls, 3);
++        assertEquals(clients.every((client) => client.closes === 1), true);
++        await response.body?.cancel();
++    });
++});
++
++Deno.test("playback rejects mismatched ranges without forwarding corrupt data", async () => {
++    let posts = 0;
++    await withNetworkMock((_input, init) => {
++        if (init?.method === "HEAD") {
++            return Promise.resolve(
++                new Response(null, {
++                    headers: { "content-length": "4" },
++                }),
++            );
++        }
++        posts++;
++        return Promise.resolve(
++            new Response(new Uint8Array([1, 2, 3, 4]), {
++                headers: { "content-range": "bytes 20-23/100" },
++            }),
++        );
++    }, async () => {
++        const response = await requestPlayback();
++        assertEquals(response.status, 502);
++        assertEquals(
++            await response.text(),
++            "googlevideo POST request failed",
++        );
++        assertEquals(posts, 1);
++    });
++});
++
++Deno.test("real HTTP sockets are replaced on 403 and reused after recovery", async () => {
++    const ports: number[] = [];
++    const server = Deno.serve({
++        hostname: "127.0.0.1",
++        port: 0,
++        onListen() {},
++    }, (_request, info) => {
++        ports.push(info.remoteAddr.port);
++        return new Response(null, { status: ports.length === 1 ? 403 : 200 });
++    });
++    const fetchClient = getFetchClient(recoveryConfig());
++    try {
++        const url = `http://127.0.0.1:${server.addr.port}/`;
++        assertEquals((await fetchClient(url, { method: "HEAD" })).status, 200);
++        assertEquals((await fetchClient(url, { method: "HEAD" })).status, 200);
++        assertEquals(ports.length, 3);
++        assertEquals(ports[0] === ports[1], false);
++        assertEquals(ports[1], ports[2]);
++    } finally {
++        fetchClient.close();
++        await server.shutdown();
++    }
++});
++
++Deno.test("explicit session pool retirement lets active responses drain", async () => {
++    let signal: AbortSignal | undefined;
++    await withNetworkMock((_input, init) => {
++        signal = init!.signal!;
++        return Promise.resolve(new Response(new Uint8Array([1, 2])));
++    }, async (clients) => {
++        const fetchClient = getFetchClient(recoveryConfig());
++        const response = await fetchClient("https://example.com");
++        fetchClient.retire();
++        assertEquals(clients[0].closes, 0);
++        assertEquals(signal!.aborted, false);
++        assertEquals(
++            new Uint8Array(await response.arrayBuffer()),
++            new Uint8Array([1, 2]),
++        );
++        assertEquals(clients[0].closes, 1);
++    });
++});
++
++Deno.test("real HTTP requests in flight survive a forced pool rotation", async () => {
++    const ports: number[] = [];
++    const started = Promise.withResolvers<void>();
++    const delayed = Promise.withResolvers<Response>();
++    const server = Deno.serve({
++        hostname: "127.0.0.1",
++        port: 0,
++        onListen() {},
++    }, (_request, info) => {
++        ports.push(info.remoteAddr.port);
++        if (ports.length > 1) return new Response("fresh");
++        started.resolve();
++        return delayed.promise;
++    });
++    const fetchClient = getFetchClient(recoveryConfig());
++    try {
++        const url = `http://127.0.0.1:${server.addr.port}/`;
++        const inFlight = fetchClient(url, { method: "POST" });
++        await started.promise;
++        fetchClient.rotate();
++        assertEquals(await (await fetchClient(url)).text(), "fresh");
++        delayed.resolve(new Response("drained"));
++        assertEquals(await (await inFlight).text(), "drained");
++        assertEquals(ports[0] === ports[1], false);
++    } finally {
++        fetchClient.close();
++        await server.shutdown();
++    }
++});
+-- 
+2.56.1
+

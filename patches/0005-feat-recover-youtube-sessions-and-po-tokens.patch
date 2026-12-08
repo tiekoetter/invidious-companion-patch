@@ -1,0 +1,2109 @@
+From 3f04759bd8ce5570e5f08f23b6f9aa74ab5a3772 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?L=C3=A9on=20Tiek=C3=B6tter?= <leon@tiekoetter.com>
+Date: Tue, 8 Dec 2026 23:27:55 +0100
+Subject: [PATCH] feat: recover YouTube sessions and PO tokens
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Share one YouTube session, with its PO-token minter and API connection
+pool, between requests, startup and scheduled regeneration, and replace it
+when YouTube stops serving it. Request recovery is enabled together with
+connection recovery by networking.connection_recovery_attempts; OAuth
+sessions are unaffected.
+
+A player answer that points at the session rather than the video triggers
+a shared refresh:
+
+- "This content isn't available, try again later".
+- A bare "Video unavailable" or "Video nicht verfügbar" reason. A video
+  that really is gone answers "This video is unavailable"; the bare form
+  is then only the heading of its error screen, which is not read.
+- A playable response without any usable playback format. Individual
+  formats without a URL or cipher are skipped.
+
+Both of YouTube's error screens are read, and one of an unknown shape does
+not hide the reason.
+
+Only the requests the current session could not serve are held. They wait
+until the refresh settles, however long generation takes, or until their
+client disconnects, and are then retried on the replacement. Everything
+else keeps using the current session, also during scheduled refreshes. A
+recovery refresh repeats a failed generation up to
+connection_recovery_attempts times. It moves the failing session to a
+fresh connection and retires its pool once replaced; responses in flight
+finish.
+
+The interval between recovery refreshes starts at
+networking.connection_recovery_timeout_ms, is measured from the end of a
+refresh and doubles, up to 5 minutes, while refreshes fail or do not fix
+the request. A refresh is bounded by
+networking.session_refresh_timeout_ms (default 120000). An abandoned
+PO-token generation stops its worker and does not replace the workers of
+the session in use.
+
+Startup keeps generating until a session with a token minter exists, once
+a minute after the first attempts, instead of giving up after five.
+
+When no working session can be restored, the player endpoint answers with
+a player-shaped companion error, and the latest version, DASH manifest and
+captions routes with a readable 503. YouTube's bot check ("Sign in to
+confirm you're not a bot", also in German) is reported the same way: as a
+companion error that asks to try again and quotes YouTube's response,
+instead of an instruction the viewer cannot follow. Age-restricted and
+private videos keep YouTube's wording.
+
+The captions route mints its token with the current session, because the
+worker of a replaced session no longer answers.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ config/config.example.toml                   |    9 +
+ src/lib/helpers/config.ts                    |    4 +
+ src/lib/helpers/youtubePlayerHandling.ts     |   50 +-
+ src/lib/helpers/youtubePlayerReq.ts          |   18 +-
+ src/lib/helpers/youtubeSessionRecovery.ts    |  303 +++++
+ src/lib/jobs/potoken.ts                      |   33 +-
+ src/lib/types/HonoVariables.ts               |    2 +
+ src/main.ts                                  |  107 +-
+ src/routes/invidious_routes/captions.ts      |   22 +-
+ src/routes/invidious_routes/dashManifest.ts  |   12 +-
+ src/routes/invidious_routes/latestVersion.ts |   12 +-
+ src/routes/youtube_api_routes/player.ts      |    5 +-
+ src/tests/youtubeSessionRecovery_test.ts     | 1066 ++++++++++++++++++
+ 13 files changed, 1578 insertions(+), 65 deletions(-)
+ create mode 100644 src/lib/helpers/youtubeSessionRecovery.ts
+ create mode 100644 src/tests/youtubeSessionRecovery_test.ts
+
+diff --git a/config/config.example.toml b/config/config.example.toml
+index fe7c358..ad80995 100644
+--- a/config/config.example.toml
++++ b/config/config.example.toml
+@@ -48,10 +48,19 @@
+ # # Set to 0 to disable connection rotation.
+ # connection_rotation_ms = 0 # env variable: NETWORKING_CONNECTION_ROTATION_MS
+ # # Extra attempts on fresh connections after validation/playback failures.
++# # Specific temporary player errors also trigger a shared session/PO-token refresh,
++# # which repeats a failed generation up to this many times. A request that hit
++# # such an error is held until the refresh settles and is then retried; all
++# # other requests keep using the current session in the meantime.
+ # # Set to 0 to disable failure recovery. Healthy connections remain reusable.
+ # connection_recovery_attempts = 0 # env variable: NETWORKING_CONNECTION_RECOVERY_ATTEMPTS
+ # # Recovery window after the first failure, including the remaining video chunk.
++# # Also the minimum interval between session refreshes triggered by player
++# # errors. It doubles, up to 5 minutes, while refreshes fail or do not help.
+ # connection_recovery_timeout_ms = 10000 # env variable: NETWORKING_CONNECTION_RECOVERY_TIMEOUT_MS
++# # Upper bound for one session/PO-token refresh, including repeated generations.
++# # A refresh exceeding it is abandoned, which also releases the requests it holds.
++# session_refresh_timeout_ms = 120000 # env variable: NETWORKING_SESSION_REFRESH_TIMEOUT_MS
+ 
+ # [networking.videoplayback]
+ # # Enable YouTube new video format UMP
+diff --git a/src/lib/helpers/config.ts b/src/lib/helpers/config.ts
+index a4713b4..825eb45 100644
+--- a/src/lib/helpers/config.ts
++++ b/src/lib/helpers/config.ts
+@@ -89,6 +89,10 @@ export const ConfigSchema = z.object({
+             Number(Deno.env.get("NETWORKING_CONNECTION_RECOVERY_TIMEOUT_MS")) ||
+                 10_000,
+         ),
++        session_refresh_timeout_ms: z.number().int().positive().default(
++            Number(Deno.env.get("NETWORKING_SESSION_REFRESH_TIMEOUT_MS")) ||
++                120_000,
++        ),
+         fetch: z.object({
+             timeout_ms: z.number().default(
+                 Number(Deno.env.get("NETWORKING_FETCH_TIMEOUT_MS")) || 30_000,
+diff --git a/src/lib/helpers/youtubePlayerHandling.ts b/src/lib/helpers/youtubePlayerHandling.ts
+index 3c6df51..4be56e4 100644
+--- a/src/lib/helpers/youtubePlayerHandling.ts
++++ b/src/lib/helpers/youtubePlayerHandling.ts
+@@ -18,6 +18,10 @@ const { youtubePlayerReq } = await import(youtubePlayerReqLocation);
+ 
+ import type { Config } from "./config.ts";
+ import { getKv } from "./kv.ts";
++import {
++    explainYoutubeBlock,
++    type YoutubeSessionRecovery,
++} from "./youtubeSessionRecovery.ts";
+ 
+ export const youtubePlayerParsing = async ({
+     innertubeClient,
+@@ -26,6 +30,8 @@ export const youtubePlayerParsing = async ({
+     tokenMinter,
+     metrics,
+     overrideCache = false,
++    sessionRecovery,
++    signal,
+ }: {
+     innertubeClient: Innertube;
+     videoId: string;
+@@ -33,6 +39,8 @@ export const youtubePlayerParsing = async ({
+     tokenMinter: TokenMinter;
+     metrics: Metrics | undefined;
+     overrideCache?: boolean;
++    sessionRecovery?: YoutubeSessionRecovery;
++    signal?: AbortSignal;
+ }): Promise<object> => {
+     const cacheEnabled = overrideCache ? false : config.cache.enabled;
+     const kv = await getKv(config);
+@@ -43,15 +51,25 @@ export const youtubePlayerParsing = async ({
+     if (videoCached != null && cacheEnabled) {
+         return JSON.parse(new TextDecoder().decode(decompress(videoCached)));
+     } else {
+-        const youtubePlayerResponse = await youtubePlayerReq(
+-            innertubeClient,
+-            videoId,
+-            config,
+-            tokenMinter,
+-        );
++        const youtubePlayerResponse: ApiResponse = sessionRecovery
++            ? await sessionRecovery.player((session) => {
++                innertubeClient = session.innertubeClient;
++                return youtubePlayerReq(
++                    innertubeClient,
++                    videoId,
++                    config,
++                    session.tokenMinter ?? tokenMinter,
++                );
++            }, signal)
++            : await youtubePlayerReq(
++                innertubeClient,
++                videoId,
++                config,
++                tokenMinter,
++            );
+         const videoData = youtubePlayerResponse.data;
+ 
+-        if (videoData.playabilityStatus.status === "ERROR") {
++        if (videoData.playabilityStatus?.status === "ERROR") {
+             return videoData;
+         }
+ 
+@@ -66,16 +84,16 @@ export const youtubePlayerParsing = async ({
+         // Modify the original YouTube response to include deciphered URLs
+         if (streamingData && videoData && videoData.streamingData) {
+             const ecatcherServiceTracking = videoData.responseContext
+-                ?.serviceTrackingParams.find((o: { service: string }) =>
+-                    o.service === "ECATCHER"
++                ?.serviceTrackingParams?.find((tracking) =>
++                    tracking.service === "ECATCHER"
+                 );
+             const clientNameUsed = ecatcherServiceTracking?.params?.find((
+-                o: { key: string },
+-            ) => o.key === "client.name");
++                parameter,
++            ) => parameter.key === "client.name");
+             // no need to decipher on IOS nor ANDROID
+             if (
+-                !clientNameUsed?.value.includes("IOS") &&
+-                !clientNameUsed?.value.includes("ANDROID")
++                !clientNameUsed?.value?.includes("IOS") &&
++                !clientNameUsed?.value?.includes("ANDROID")
+             ) {
+                 for (
+                     let index = 0;
+@@ -84,6 +102,8 @@ export const youtubePlayerParsing = async ({
+                 ) {
+                     const format = videoData.streamingData.formats[index];
+ 
++                    if (!format.url && !format.signatureCipher) continue;
++
+                     format.url = await streamingData.formats[index]
+                         .decipher(
+                             innertubeClient.session.player,
+@@ -105,6 +125,8 @@ export const youtubePlayerParsing = async ({
+                     const format =
+                         videoData.streamingData.adaptiveFormats[index];
+ 
++                    if (!format.url && !format.signatureCipher) continue;
++
+                     format.url = await streamingData.adaptive_formats[index]
+                         .decipher(
+                             innertubeClient.session.player,
+@@ -158,6 +180,8 @@ export const youtubePlayerParsing = async ({
+             }
+         } else {
+             metrics?.checkInnertubeResponse(videoData);
++            const blocked = explainYoutubeBlock(videoData.playabilityStatus);
++            if (blocked) videoOnlyNecessaryInfo.playabilityStatus = blocked;
+         }
+ 
+         return videoOnlyNecessaryInfo;
+diff --git a/src/lib/helpers/youtubePlayerReq.ts b/src/lib/helpers/youtubePlayerReq.ts
+index e2272cd..000d53d 100644
+--- a/src/lib/helpers/youtubePlayerReq.ts
++++ b/src/lib/helpers/youtubePlayerReq.ts
+@@ -3,6 +3,7 @@ import NavigationEndpoint from "youtubei.js/NavigationEndpoint";
+ import type { TokenMinter } from "../jobs/potoken.ts";
+ 
+ import type { Config } from "./config.ts";
++import { RetryableYoutubeSessionError } from "./youtubeSessionRecovery.ts";
+ 
+ function callWatchEndpoint(
+     videoId: string,
+@@ -67,7 +68,7 @@ export const youtubePlayerReq = async (
+     if (
+         !innertubeClientOauthEnabled &&
+         youtubePlayerResponse.data.streamingData &&
+-        youtubePlayerResponse.data.streamingData.adaptiveFormats[0].url ===
++        youtubePlayerResponse.data.streamingData.adaptiveFormats[0]?.url ===
+             undefined
+     ) {
+         console.log(
+@@ -111,5 +112,20 @@ export const youtubePlayerReq = async (
+         }
+     }
+ 
++    const streamingData = youtubePlayerResponse.data.streamingData;
++    const formats = [
++        ...(streamingData?.formats ?? []),
++        ...(streamingData?.adaptiveFormats ?? []),
++    ];
++    if (
++        youtubePlayerResponse.data.playabilityStatus?.status !== "ERROR" &&
++        streamingData && formats.length > 0 &&
++        !formats.some((format) => format.url || format.signatureCipher)
++    ) {
++        throw new RetryableYoutubeSessionError(
++            "YouTube player response contained no usable playback formats",
++        );
++    }
++
+     return youtubePlayerResponse;
+ };
+diff --git a/src/lib/helpers/youtubeSessionRecovery.ts b/src/lib/helpers/youtubeSessionRecovery.ts
+new file mode 100644
+index 0000000..c1f860c
+--- /dev/null
++++ b/src/lib/helpers/youtubeSessionRecovery.ts
+@@ -0,0 +1,303 @@
++import { abortable, delay } from "@std/async";
++import type { ApiResponse, Innertube } from "youtubei.js";
++import { z } from "zod";
++import type { TokenMinter } from "../jobs/potoken.ts";
++
++export type YoutubeSession = {
++    innertubeClient: Innertube;
++    tokenMinter?: TokenMinter;
++    rotate?: () => void;
++    retire?: () => void;
++};
++
++export class RetryableYoutubeSessionError extends Error {}
++
++const TextSchema = z.object({
++    simpleText: z.string().optional(),
++    runs: z.array(z.object({ text: z.string() })).optional(),
++});
++
++const PlayabilitySchema = z.object({
++    status: z.enum(["ERROR", "UNPLAYABLE"]),
++    reason: z.string().optional(),
++    // An error screen of a shape not known here must not hide the reason.
++    errorScreen: z.object({
++        playerErrorMessageRenderer: z.object({
++            reason: TextSchema.optional(),
++            subreason: TextSchema.optional(),
++        }).optional(),
++        // Its title is not read: "Video unavailable" also heads the screen of
++        // a video that really is gone.
++        playerInterstitialRenderer: z.object({
++            content: z.object({
++                interstitialViewModel: z.object({
++                    description: z.object({ content: z.string() }),
++                }),
++            }),
++        }).optional(),
++    }).optional().catch(undefined),
++});
++
++const FAILED_MESSAGE =
++    "Companion could not restore its YouTube connection. Please try again shortly.";
++const BLOCKED_MESSAGE =
++    "Companion error: YouTube temporarily refused this instance's request, so the video could not be loaded. This is a problem on the server; you do not need to sign in or change anything. Trying again in a few seconds or minutes should be enough.";
++const MAX_RECOVERY_INTERVAL_MS = 5 * 60_000;
++
++const normalise = (text: string) =>
++    text.replace(/\u2019/g, "'").replace(/\s+/g, " ").trim().toLowerCase();
++
++// Invidious shows the subreason if there is one and the reason otherwise.
++function companionError(message: string) {
++    return {
++        status: "ERROR",
++        reason: message,
++        errorScreen: {
++            playerErrorMessageRenderer: {
++                reason: { simpleText: message },
++                subreason: { simpleText: message },
++            },
++        },
++    };
++}
++
++// The messages companion wrote itself, which routes answer with a 503.
++export function companionErrorMessage(data: unknown): string | undefined {
++    const parsed = z.object({
++        playabilityStatus: z.object({
++            status: z.literal("ERROR"),
++            reason: z.string(),
++        }),
++    }).safeParse(data);
++    if (!parsed.success) return;
++    const { reason } = parsed.data.playabilityStatus;
++    return reason === FAILED_MESSAGE || reason.startsWith(BLOCKED_MESSAGE)
++        ? reason
++        : undefined;
++}
++
++// YouTube's bot check is aimed at companion. Passed on as it is, it reads
++// as an instruction to the viewer, who can neither sign in here nor fix it.
++// Age-restricted and private videos also answer LOGIN_REQUIRED and are left
++// alone.
++export function explainYoutubeBlock(playabilityStatus: unknown) {
++    const parsed = z.object({
++        status: z.literal("LOGIN_REQUIRED"),
++        reason: z.string(),
++    }).safeParse(playabilityStatus);
++    if (
++        !parsed.success ||
++        !/confirm you(?:'re| are) not a bot|dass du kein bot bist/.test(
++            normalise(parsed.data.reason),
++        )
++    ) return;
++    return companionError(
++        `${BLOCKED_MESSAGE} YouTube's response: "${parsed.data.reason.trim()}"`,
++    );
++}
++
++export function isTemporaryPlayerFailure(response: ApiResponse): boolean {
++    const parsed = PlayabilitySchema.safeParse(
++        response.data?.playabilityStatus,
++    );
++    if (!parsed.success) return false;
++    const renderer = parsed.data.errorScreen?.playerErrorMessageRenderer;
++    const text = (value: z.infer<typeof TextSchema> | undefined) =>
++        value?.simpleText ?? value?.runs?.map((run) => run.text).join("");
++    const reason = parsed.data.reason ?? text(renderer?.reason);
++    const subreason = text(renderer?.subreason) ??
++        parsed.data.errorScreen?.playerInterstitialRenderer?.content
++            .interstitialViewModel.description.content;
++    return [
++        reason,
++        text(renderer?.reason),
++        subreason,
++        [reason, subreason].filter(Boolean).join(" "),
++    ]
++        .some((value) =>
++            typeof value === "string" &&
++            /^(?:this content (?:isn't|is not) available[,!.]? try again later|video unavailable|video nicht verfügbar)[.!]?$/
++                .test(normalise(value))
++        );
++}
++
++export class YoutubeSessionRecovery {
++    #current: YoutubeSession;
++    #refreshing: Promise<YoutubeSession> | undefined;
++    #nextRecoveryAt = -Infinity;
++    // Consecutive recovery refreshes that failed or did not fix the request.
++    #strikes = 0;
++    #struck: YoutubeSession | undefined;
++
++    constructor(
++        initial: YoutubeSession,
++        // Must give up once the signal aborts.
++        private readonly createSession: (
++            signal: AbortSignal,
++        ) => Promise<YoutubeSession>,
++        private readonly options: {
++            attempts: number;
++            timeoutMs: number;
++            refreshTimeoutMs: number;
++        },
++    ) {
++        this.#current = initial;
++    }
++
++    get current(): YoutubeSession {
++        return this.#current;
++    }
++
++    // Startup and scheduled refreshes: requests keep using the current
++    // session until its replacement is ready.
++    refresh(): Promise<YoutubeSession> {
++        return this.#refreshing ?? this.#generate(0);
++    }
++
++    // Startup: without a usable session nothing can be served, so keep
++    // generating, however often that fails, until `ready` holds. It can also
++    // start to hold because a scheduled refresh succeeded in the meantime.
++    async refreshUntil(
++        ready: (session: YoutubeSession) => boolean,
++        onFailure: (err: unknown, failures: number) => void,
++        delayMs = { min: 1_000, max: 60_000 },
++    ): Promise<void> {
++        let wait = delayMs.min;
++        for (let failures = 1; !ready(this.#current); failures++) {
++            try {
++                await this.refresh();
++                return;
++            } catch (err) {
++                onFailure(err, failures);
++                await delay(wait);
++                wait = Math.min(wait * 5, delayMs.max);
++            }
++        }
++    }
++
++    #generate(retries: number): Promise<YoutubeSession> {
++        const previous = this.#current;
++        // Without a bound, a generation that never settles would hold its
++        // requests and block every later refresh.
++        const deadline = AbortSignal.timeout(this.options.refreshTimeoutMs);
++        const create = async () => {
++            for (let attempt = 0;; attempt++) {
++                try {
++                    return await abortable(
++                        this.createSession(deadline),
++                        deadline,
++                    );
++                } catch (err) {
++                    if (deadline.aborted) {
++                        throw new Error(
++                            "YouTube session generation timed out",
++                            { cause: err },
++                        );
++                    }
++                    if (attempt >= retries) throw err;
++                }
++            }
++        };
++        const refreshing = create().then((session) => {
++            this.#current = session;
++            previous.retire?.();
++            return session;
++        }).finally(() => {
++            this.#refreshing = undefined;
++        });
++        this.#refreshing = refreshing;
++        return refreshing;
++    }
++
++    #backOff() {
++        this.#nextRecoveryAt = Date.now() + Math.min(
++            this.options.timeoutMs * 2 ** this.#strikes,
++            MAX_RECOVERY_INTERVAL_MS,
++        );
++    }
++
++    #strike(session?: YoutubeSession) {
++        if (session) {
++            // Count a replacement once, however many requests it did not fix.
++            if (session === this.#struck) return;
++            this.#struck = session;
++        }
++        this.#strikes++;
++        this.#backOff();
++    }
++
++    #recover(failed: YoutubeSession): Promise<YoutubeSession> {
++        if (this.#refreshing) return this.#refreshing;
++        if (failed !== this.#current) return Promise.resolve(this.#current);
++        if (Date.now() < this.#nextRecoveryAt) {
++            return Promise.reject(
++                new Error("Session recovery is cooling down"),
++            );
++        }
++        console.warn(
++            "[WARN] Refreshing YouTube session after a temporary player failure",
++        );
++        // The current session keeps serving other requests meanwhile, on a
++        // fresh connection.
++        failed.rotate?.();
++        const refreshing = this.#generate(this.options.attempts);
++        refreshing.then(() => this.#backOff(), () => this.#strike());
++        return refreshing;
++    }
++
++    async player(
++        request: (session: YoutubeSession) => Promise<ApiResponse>,
++        callerSignal?: AbortSignal,
++    ): Promise<ApiResponse> {
++        callerSignal?.throwIfAborted();
++        if (!this.options.attempts) return await request(this.#current);
++
++        const wait = <Result>(promise: Promise<Result>) =>
++            callerSignal ? abortable(promise, callerSignal) : promise;
++        const attempt = async (session: YoutubeSession) => {
++            try {
++                return await wait(request(session));
++            } catch (err) {
++                callerSignal?.throwIfAborted();
++                if (err instanceof RetryableYoutubeSessionError) return;
++                throw err;
++            }
++        };
++
++        const failed = this.#current;
++        const response = await attempt(failed);
++        if (response && !isTemporaryPlayerFailure(response)) return response;
++
++        // Only a request the current session could not serve is held, until
++        // the shared refresh settles or its client disconnects.
++        let session: YoutubeSession;
++        try {
++            session = await wait(this.#recover(failed));
++        } catch {
++            callerSignal?.throwIfAborted();
++            return this.unavailable(response);
++        }
++        const retried = await attempt(session);
++        if (retried && !isTemporaryPlayerFailure(retried)) {
++            this.#strikes = 0;
++            this.#backOff();
++            return retried;
++        }
++        // A second session did not help either, so the failure is unlikely to
++        // be fixed by generating more of them.
++        this.#strike(session);
++        return this.unavailable(retried ?? response);
++    }
++
++    private unavailable(response?: ApiResponse): ApiResponse {
++        return {
++            success: true,
++            status_code: 200,
++            ...response,
++            data: {
++                ...response?.data,
++                playabilityStatus: companionError(FAILED_MESSAGE),
++            },
++        };
++    }
++}
+diff --git a/src/lib/jobs/potoken.ts b/src/lib/jobs/potoken.ts
+index 8d8fa7d..5e69519 100644
+--- a/src/lib/jobs/potoken.ts
++++ b/src/lib/jobs/potoken.ts
+@@ -5,6 +5,7 @@ import {
+ } from "../helpers/youtubePlayerHandling.ts";
+ import type { Config } from "../helpers/config.ts";
+ import { Metrics } from "../helpers/metrics.ts";
++import type { RotatingFetchClient } from "../helpers/getFetchClient.ts";
+ let getFetchClientLocation = "getFetchClient";
+ if (Deno.env.get("GET_FETCH_CLIENT_LOCATION")) {
+     if (Deno.env.has("DENO_COMPILED")) {
+@@ -61,7 +62,13 @@ export type TokenMinter = ReturnType<typeof createMinter>;
+ export const poTokenGenerate = (
+     config: Config,
+     metrics: Metrics | undefined,
+-): Promise<{ innertubeClient: Innertube; tokenMinter: TokenMinter }> => {
++    signal?: AbortSignal,
++): Promise<{
++    innertubeClient: Innertube;
++    tokenMinter: TokenMinter;
++    rotate: () => void;
++    retire: () => void;
++}> => {
+     const { promise, resolve, reject } = Promise.withResolvers<
+         Awaited<ReturnType<typeof poTokenGenerate>>
+     >();
+@@ -75,6 +82,13 @@ export const poTokenGenerate = (
+     );
+     // take note of the worker so we can kill it once a new one takes its place
+     workers.push(worker);
++    let sessionFetch: RotatingFetchClient | undefined;
++    const abandon = () => {
++        worker.terminate();
++        sessionFetch?.close?.();
++        reject(signal?.reason);
++    };
++    signal?.addEventListener("abort", abandon, { once: true });
+     worker.addEventListener("message", async (event) => {
+         const parsedMessage = OutputMessageSchema.parse(event.data);
+ 
+@@ -89,17 +103,19 @@ export const poTokenGenerate = (
+         if (parsedMessage.type === "error") {
+             console.log({ errorFromWorker: parsedMessage.error });
+             worker.terminate();
++            sessionFetch?.close?.();
+             reject(parsedMessage.error);
+         }
+ 
+         // worker is initialised and has passed back a session token and visitor data
+         if (parsedMessage.type === "initialised") {
+             try {
++                sessionFetch = getFetchClient(config);
+                 const instantiatedInnertubeClient = await Innertube.create({
+                     enable_session_cache: false,
+                     po_token: parsedMessage.sessionPoToken,
+                     visitor_data: parsedMessage.visitorData,
+-                    fetch: getFetchClient(config),
++                    fetch: sessionFetch,
+                     generate_session_locally: true,
+                     cookie: config.youtube_session.cookies || undefined,
+                     player_id: PLAYER_ID,
+@@ -111,7 +127,12 @@ export const poTokenGenerate = (
+                     config,
+                     integrityTokenBasedMinter: minter,
+                     metrics,
++                    signal,
+                 });
++                // An abandoned generation must not replace the workers of
++                // the session that is in use.
++                signal?.throwIfAborted();
++                signal?.removeEventListener("abort", abandon);
+                 console.log("[INFO] Successfully generated PO token");
+                 const numberToKill = workers.length - 1;
+                 for (let i = 0; i < numberToKill; i++) {
+@@ -121,12 +142,15 @@ export const poTokenGenerate = (
+                 return resolve({
+                     innertubeClient: instantiatedInnertubeClient,
+                     tokenMinter: minter,
++                    rotate: () => sessionFetch?.rotate?.(),
++                    retire: () => sessionFetch?.retire?.(),
+                 });
+             } catch (err) {
+                 console.log("[WARN] Failed to get valid PO token, will retry", {
+                     err,
+                 });
+                 worker.terminate();
++                sessionFetch?.close?.();
+                 reject(err);
+             }
+         }
+@@ -140,11 +164,13 @@ async function checkToken({
+     config,
+     integrityTokenBasedMinter,
+     metrics,
++    signal,
+ }: {
+     instantiatedInnertubeClient: Innertube;
+     config: Config;
+     integrityTokenBasedMinter: TokenMinter;
+     metrics: Metrics | undefined;
++    signal?: AbortSignal;
+ }) {
+     const fetchImpl = getFetchClient(config);
+ 
+@@ -173,6 +199,7 @@ async function checkToken({
+         const maxAttempts = Math.min(3, videos.length);
+         for (let attempt = 0; attempt < maxAttempts; attempt++) {
+             const video = videos[attempt];
++            signal?.throwIfAborted();
+ 
+             try {
+                 // Type guard to ensure video has an id property
+@@ -248,5 +275,7 @@ async function checkToken({
+     } catch (err) {
+         console.log("Failed to validate PO token using search method", { err });
+         throw err;
++    } finally {
++        fetchImpl.close?.();
+     }
+ }
+diff --git a/src/lib/types/HonoVariables.ts b/src/lib/types/HonoVariables.ts
+index f1e64d5..d504d24 100644
+--- a/src/lib/types/HonoVariables.ts
++++ b/src/lib/types/HonoVariables.ts
+@@ -2,10 +2,12 @@ import { Innertube } from "youtubei.js";
+ import type { TokenMinter } from "../jobs/potoken.ts";
+ import type { Config } from "../helpers/config.ts";
+ import { Metrics } from "../helpers/metrics.ts";
++import type { YoutubeSessionRecovery } from "../helpers/youtubeSessionRecovery.ts";
+ 
+ export type HonoVariables = {
+     innertubeClient: Innertube;
+     config: Config;
+     tokenMinter: TokenMinter | undefined;
+     metrics: Metrics | undefined;
++    sessionRecovery?: YoutubeSessionRecovery;
+ };
+diff --git a/src/main.ts b/src/main.ts
+index a6a7eaa..72e3a88 100644
+--- a/src/main.ts
++++ b/src/main.ts
+@@ -1,9 +1,8 @@
+ import { Hono } from "hono";
+ import { companionRoutes, miscRoutes } from "./routes/index.ts";
+ import { Innertube, Platform } from "youtubei.js";
+-import { poTokenGenerate, type TokenMinter } from "./lib/jobs/potoken.ts";
++import { poTokenGenerate } from "./lib/jobs/potoken.ts";
+ import { USER_AGENT } from "bgutils";
+-import { retry } from "@std/async";
+ import type { HonoVariables } from "./lib/types/HonoVariables.ts";
+ import { parseArgs } from "@std/cli/parse-args";
+ import { existsSync } from "@std/fs/exists";
+@@ -13,6 +12,7 @@ const config = await parseConfig();
+ import { Metrics } from "./lib/helpers/metrics.ts";
+ import { PLAYER_ID } from "./constants.ts";
+ import { jsInterpreter } from "./lib/helpers/jsInterpreter.ts";
++import { YoutubeSessionRecovery } from "./lib/helpers/youtubeSessionRecovery.ts";
+ 
+ const args = parseArgs(Deno.args);
+ 
+@@ -47,8 +47,6 @@ const companionApp = new Hono({
+ }).basePath(config.server.base_path);
+ const metrics = config.server.enable_metrics ? new Metrics() : undefined;
+ 
+-let tokenMinter: TokenMinter | undefined;
+-let innertubeClient: Innertube;
+ let innertubeClientFetchPlayer = true;
+ const innertubeClientOauthEnabled = config.youtube_session.oauth_enabled;
+ const innertubeClientJobPoTokenEnabled =
+@@ -73,33 +71,68 @@ if (!innertubeClientOauthEnabled) {
+ 
+ Platform.shim.eval = jsInterpreter;
+ 
+-innertubeClient = await Innertube.create({
++const initialFetchClient = getFetchClient(config);
++const innertubeClient = await Innertube.create({
+     enable_session_cache: false,
+     retrieve_player: innertubeClientFetchPlayer,
+-    fetch: getFetchClient(config),
++    fetch: initialFetchClient,
+     cookie: innertubeClientCookies || undefined,
+     user_agent: USER_AGENT,
+     player_id: PLAYER_ID,
+ });
+ 
++const sessionRecovery = new YoutubeSessionRecovery({
++    innertubeClient,
++    rotate: () => initialFetchClient.rotate?.(),
++    retire: () => initialFetchClient.retire?.(),
++}, async (signal) => {
++    if (innertubeClientJobPoTokenEnabled) {
++        return await poTokenGenerate(config, metrics, signal);
++    }
++    const fetchClient = getFetchClient(config);
++    try {
++        const client = await Innertube.create({
++            enable_session_cache: false,
++            fetch: fetchClient,
++            retrieve_player: innertubeClientFetchPlayer,
++            user_agent: USER_AGENT,
++            cookie: innertubeClientCookies || undefined,
++            player_id: PLAYER_ID,
++        });
++        signal.throwIfAborted();
++        return {
++            innertubeClient: client,
++            rotate: () => fetchClient.rotate?.(),
++            retire: () => fetchClient.retire?.(),
++        };
++    } catch (err) {
++        fetchClient.close?.();
++        throw err;
++    }
++}, {
++    attempts: config.networking.connection_recovery_attempts,
++    timeoutMs: config.networking.connection_recovery_timeout_ms,
++    refreshTimeoutMs: config.networking.session_refresh_timeout_ms,
++});
++
+ if (!innertubeClientOauthEnabled) {
+     if (innertubeClientJobPoTokenEnabled) {
+         // Initialize tokenMinter in background to not block server startup
+         console.log("[INFO] Starting PO token generation in background...");
+-        retry(
+-            poTokenGenerate.bind(
+-                poTokenGenerate,
+-                config,
+-                metrics,
+-            ),
+-            { minTimeout: 1_000, maxTimeout: 60_000, multiplier: 5, jitter: 0 },
+-        ).then((result) => {
+-            innertubeClient = result.innertubeClient;
+-            tokenMinter = result.tokenMinter;
+-            tokenMinterReadyResolve?.();
+-        }).catch((err) => {
+-            console.error("[ERROR] Failed to initialize PO token:", err);
+-            metrics?.potokenGenerationFailure.inc();
++        sessionRecovery.refreshUntil(
++            (session) => session.tokenMinter !== undefined,
++            (err, failures) => {
++                metrics?.potokenGenerationFailure.inc();
++                if (failures === 5) {
++                    console.error(
++                        "[ERROR] Failed to initialize PO token, still retrying:",
++                        err,
++                    );
++                    // Tests stop waiting here, as they did when startup gave up.
++                    tokenMinterReadyResolve?.();
++                }
++            },
++        ).then(() => {
+             tokenMinterReadyResolve?.();
+         });
+     } else {
+@@ -111,25 +144,13 @@ if (!innertubeClientOauthEnabled) {
+         config.jobs.youtube_session.frequency,
+         { backoffSchedule: [5_000, 15_000, 60_000, 180_000] },
+         async () => {
+-            if (innertubeClientJobPoTokenEnabled) {
+-                try {
+-                    ({ innertubeClient, tokenMinter } = await poTokenGenerate(
+-                        config,
+-                        metrics,
+-                    ));
+-                } catch (err) {
++            try {
++                await sessionRecovery.refresh();
++            } catch (err) {
++                if (innertubeClientJobPoTokenEnabled) {
+                     metrics?.potokenGenerationFailure.inc();
+-                    throw err;
+                 }
+-            } else {
+-                innertubeClient = await Innertube.create({
+-                    enable_session_cache: false,
+-                    fetch: getFetchClient(config),
+-                    retrieve_player: innertubeClientFetchPlayer,
+-                    user_agent: USER_AGENT,
+-                    cookie: innertubeClientCookies || undefined,
+-                    player_id: PLAYER_ID,
+-                });
++                throw err;
+             }
+         },
+     );
+@@ -158,8 +179,16 @@ if (!innertubeClientOauthEnabled) {
+ }
+ 
+ companionApp.use("*", async (c, next) => {
+-    c.set("innertubeClient", innertubeClient);
+-    c.set("tokenMinter", tokenMinter);
++    const session = sessionRecovery.current;
++    c.set("innertubeClient", session.innertubeClient);
++    c.set("tokenMinter", session.tokenMinter);
++    c.set(
++        "sessionRecovery",
++        !innertubeClientOauthEnabled &&
++            config.networking.connection_recovery_attempts > 0
++            ? sessionRecovery
++            : undefined,
++    );
+     c.set("config", config);
+     c.set("metrics", metrics);
+     await next();
+diff --git a/src/routes/invidious_routes/captions.ts b/src/routes/invidious_routes/captions.ts
+index 184a89b..ac31f7f 100644
+--- a/src/routes/invidious_routes/captions.ts
++++ b/src/routes/invidious_routes/captions.ts
+@@ -10,6 +10,7 @@ import { handleTranscripts } from "../../lib/helpers/youtubeTranscriptsHandling.
+ import { HTTPException } from "hono/http-exception";
+ import { validateVideoId } from "../../lib/helpers/validateVideoId.ts";
+ import { TOKEN_MINTER_NOT_READY_MESSAGE } from "../../constants.ts";
++import { companionErrorMessage } from "../../lib/helpers/youtubeSessionRecovery.ts";
+ 
+ interface AvailableCaption {
+     label: string;
+@@ -66,10 +67,21 @@ captionsHandler.get("/:videoId", async (c) => {
+         config,
+         metrics,
+         tokenMinter: tokenMinter!,
++        sessionRecovery: c.get("sessionRecovery"),
++        signal: c.req.raw.signal,
+     });
+ 
++    const companionError = companionErrorMessage(youtubePlayerResponseJson);
++    if (companionError) {
++        throw new HTTPException(503, { message: companionError });
++    }
++    // The request may have been held across a session refresh, which
++    // terminates the token worker of the session it started with.
++    const session = c.get("sessionRecovery")?.current;
++    const currentClient = session?.innertubeClient ?? innertubeClient;
++    const currentMinter = session?.tokenMinter ?? tokenMinter;
+     const videoInfo = youtubeVideoInfo(
+-        innertubeClient,
++        currentClient,
+         youtubePlayerResponseJson,
+     );
+ 
+@@ -115,16 +127,16 @@ captionsHandler.get("/:videoId", async (c) => {
+ 
+     let poToken: string | undefined;
+     let clientName: string | undefined;
+-    if (tokenMinter) {
+-        poToken = await tokenMinter(videoId);
+-        clientName = innertubeClient.session.context.client.clientName;
++    if (currentMinter) {
++        poToken = await currentMinter(videoId);
++        clientName = currentClient.session.context.client.clientName;
+     }
+ 
+     c.header("Content-Type", "text/vtt; charset=UTF-8");
+     c.header("Access-Control-Allow-Origin", "*");
+     return c.body(
+         await handleTranscripts(
+-            innertubeClient,
++            currentClient,
+             videoId,
+             match,
+             poToken,
+diff --git a/src/routes/invidious_routes/dashManifest.ts b/src/routes/invidious_routes/dashManifest.ts
+index 3ac9401..85a9c56 100644
+--- a/src/routes/invidious_routes/dashManifest.ts
++++ b/src/routes/invidious_routes/dashManifest.ts
+@@ -9,8 +9,10 @@ import { HTTPException } from "hono/http-exception";
+ import { encryptQuery } from "../../lib/helpers/encryptQuery.ts";
+ import { validateVideoId } from "../../lib/helpers/validateVideoId.ts";
+ import { TOKEN_MINTER_NOT_READY_MESSAGE } from "../../constants.ts";
++import { companionErrorMessage } from "../../lib/helpers/youtubeSessionRecovery.ts";
++import type { HonoVariables } from "../../lib/types/HonoVariables.ts";
+ 
+-const dashManifest = new Hono();
++const dashManifest = new Hono<{ Variables: HonoVariables }>();
+ 
+ dashManifest.get("/:videoId", async (c) => {
+     const { videoId } = c.req.param();
+@@ -53,9 +55,15 @@ dashManifest.get("/:videoId", async (c) => {
+         config,
+         tokenMinter: tokenMinter!,
+         metrics,
++        sessionRecovery: c.get("sessionRecovery"),
++        signal: c.req.raw.signal,
+     });
++    const companionError = companionErrorMessage(youtubePlayerResponseJson);
++    if (companionError) {
++        throw new HTTPException(503, { message: companionError });
++    }
+     const videoInfo = youtubeVideoInfo(
+-        innertubeClient,
++        c.get("sessionRecovery")?.current.innertubeClient ?? innertubeClient,
+         youtubePlayerResponseJson,
+     );
+ 
+diff --git a/src/routes/invidious_routes/latestVersion.ts b/src/routes/invidious_routes/latestVersion.ts
+index 9101ae4..d8472a8 100644
+--- a/src/routes/invidious_routes/latestVersion.ts
++++ b/src/routes/invidious_routes/latestVersion.ts
+@@ -8,8 +8,10 @@ import { verifyRequest } from "../../lib/helpers/verifyRequest.ts";
+ import { encryptQuery } from "../../lib/helpers/encryptQuery.ts";
+ import { validateVideoId } from "../../lib/helpers/validateVideoId.ts";
+ import { TOKEN_MINTER_NOT_READY_MESSAGE } from "../../constants.ts";
++import { companionErrorMessage } from "../../lib/helpers/youtubeSessionRecovery.ts";
++import type { HonoVariables } from "../../lib/types/HonoVariables.ts";
+ 
+-const latestVersion = new Hono();
++const latestVersion = new Hono<{ Variables: HonoVariables }>();
+ 
+ latestVersion.get("/", async (c) => {
+     const { check, itag, id, local, title } = c.req.query();
+@@ -57,9 +59,15 @@ latestVersion.get("/", async (c) => {
+         config,
+         tokenMinter: tokenMinter!,
+         metrics,
++        sessionRecovery: c.get("sessionRecovery"),
++        signal: c.req.raw.signal,
+     });
++    const companionError = companionErrorMessage(youtubePlayerResponseJson);
++    if (companionError) {
++        throw new HTTPException(503, { message: companionError });
++    }
+     const videoInfo = youtubeVideoInfo(
+-        innertubeClient,
++        c.get("sessionRecovery")?.current.innertubeClient ?? innertubeClient,
+         youtubePlayerResponseJson,
+     );
+ 
+diff --git a/src/routes/youtube_api_routes/player.ts b/src/routes/youtube_api_routes/player.ts
+index f416fa6..420e311 100644
+--- a/src/routes/youtube_api_routes/player.ts
++++ b/src/routes/youtube_api_routes/player.ts
+@@ -3,8 +3,9 @@ import { youtubePlayerParsing } from "../../lib/helpers/youtubePlayerHandling.ts
+ import { HTTPException } from "hono/http-exception";
+ import { validateVideoId } from "../../lib/helpers/validateVideoId.ts";
+ import { TOKEN_MINTER_NOT_READY_MESSAGE } from "../../constants.ts";
++import type { HonoVariables } from "../../lib/types/HonoVariables.ts";
+ 
+-const player = new Hono();
++const player = new Hono<{ Variables: HonoVariables }>();
+ 
+ player.post("/player", async (c) => {
+     const jsonReq = await c.req.json();
+@@ -46,6 +47,8 @@ player.post("/player", async (c) => {
+                 config,
+                 tokenMinter: tokenMinter!,
+                 metrics,
++                sessionRecovery: c.get("sessionRecovery"),
++                signal: c.req.raw.signal,
+             }),
+         );
+     }
+diff --git a/src/tests/youtubeSessionRecovery_test.ts b/src/tests/youtubeSessionRecovery_test.ts
+new file mode 100644
+index 0000000..da1e7d8
+--- /dev/null
++++ b/src/tests/youtubeSessionRecovery_test.ts
+@@ -0,0 +1,1066 @@
++import { assertEquals, assertRejects } from "./deps.ts";
++import type { ApiResponse, Innertube } from "youtubei.js";
++import { Hono } from "hono";
++import type { HonoVariables } from "../lib/types/HonoVariables.ts";
++import { ConfigSchema } from "../lib/helpers/config.ts";
++import { getFetchClient } from "../lib/helpers/getFetchClient.ts";
++import player from "../routes/youtube_api_routes/player.ts";
++import latestVersion from "../routes/invidious_routes/latestVersion.ts";
++import dashManifest from "../routes/invidious_routes/dashManifest.ts";
++import captions from "../routes/invidious_routes/captions.ts";
++import {
++    explainYoutubeBlock,
++    isTemporaryPlayerFailure,
++    RetryableYoutubeSessionError,
++    type YoutubeSession,
++    YoutubeSessionRecovery,
++} from "../lib/helpers/youtubeSessionRecovery.ts";
++import { youtubePlayerReq } from "../lib/helpers/youtubePlayerReq.ts";
++
++function session(name: string): YoutubeSession {
++    return { innertubeClient: { name } as unknown as Innertube };
++}
++
++function options(timeoutMs = 1000, refreshTimeoutMs = 60_000) {
++    return { attempts: 2, timeoutMs, refreshTimeoutMs };
++}
++
++function playerResponse(
++    reason = "This content isn't available, try again later.",
++    status = "ERROR",
++): ApiResponse {
++    return {
++        success: true,
++        status_code: 200,
++        data: { playabilityStatus: { status, reason } },
++    };
++}
++
++// As YouTube's WEB client answers a request it takes for a bot.
++function botCheck(
++    reason = "Sign in to confirm you\u2019re not a bot",
++): ApiResponse {
++    return {
++        success: true,
++        status_code: 200,
++        data: {
++            playabilityStatus: {
++                status: "LOGIN_REQUIRED",
++                reason,
++                errorScreen: {
++                    playerInterstitialRenderer: {
++                        content: {
++                            interstitialViewModel: {
++                                title: { content: reason },
++                                description: {
++                                    content: "This helps protect our community",
++                                },
++                            },
++                        },
++                    },
++                },
++            },
++        },
++    };
++}
++
++Deno.test("YouTube's bot check is reported as a companion error that names the original message", () => {
++    for (
++        const reason of [
++            "Sign in to confirm you\u2019re not a bot",
++            "Melde dich an, damit wir sehen, dass du kein Bot bist",
++        ]
++    ) {
++        const explained = explainYoutubeBlock(
++            botCheck(reason).data.playabilityStatus,
++        )!;
++        assertEquals(explained.status, "ERROR");
++        assertEquals(explained.reason.startsWith("Companion error:"), true);
++        assertEquals(explained.reason.endsWith(`"${reason}"`), true);
++        // Invidious prefers the subreason, and nothing may offer a sign-in.
++        assertEquals(explained.errorScreen, {
++            playerErrorMessageRenderer: {
++                reason: { simpleText: explained.reason },
++                subreason: { simpleText: explained.reason },
++            },
++        });
++    }
++});
++
++Deno.test("sign-in requirements that are not a bot check keep YouTube's wording", () => {
++    for (
++        const [status, reason] of [
++            ["LOGIN_REQUIRED", "Sign in to confirm your age"],
++            ["LOGIN_REQUIRED", "Please sign in"],
++            ["LOGIN_REQUIRED", "This video is private"],
++            ["UNPLAYABLE", "Sign in to confirm you\u2019re not a bot"],
++            ["OK", undefined],
++        ]
++    ) {
++        assertEquals(explainYoutubeBlock({ status, reason }), undefined);
++    }
++});
++
++// The error screen YouTube's WEB client sends now.
++function withInterstitial(
++    response: ApiResponse,
++    title: string,
++    description: string,
++): ApiResponse {
++    response.data.playabilityStatus!.errorScreen = {
++        playerInterstitialRenderer: {
++            content: {
++                interstitialViewModel: {
++                    title: { content: title },
++                    description: { content: description },
++                },
++            },
++            stateEntityStoreKey: "",
++        },
++    };
++    return response;
++}
++
++Deno.test("temporary player failure detection excludes genuine availability errors", () => {
++    assertEquals(isTemporaryPlayerFailure(playerResponse()), true);
++    assertEquals(
++        isTemporaryPlayerFailure(
++            playerResponse(
++                "This content isn\u2019t available, try again later.",
++                "UNPLAYABLE",
++            ),
++        ),
++        true,
++    );
++    for (
++        const reason of [
++            "This video is private",
++            "This video is unavailable",
++            "This video has been removed",
++            "Not available in your country",
++            "Dieses Video ist privat",
++            "Video ist in deinem Land nicht verfügbar",
++        ]
++    ) {
++        assertEquals(isTemporaryPlayerFailure(playerResponse(reason)), false);
++    }
++    assertEquals(
++        isTemporaryPlayerFailure(playerResponse(undefined, "LOGIN_REQUIRED")),
++        false,
++    );
++    // What YouTube answers for a video that does not exist: only the heading
++    // of its error screen is the bare "unavailable".
++    for (
++        const [title, reason] of [
++            ["Video unavailable", "This video is unavailable"],
++            ["Video nicht verfügbar", "Dieses Video ist nicht verfügbar"],
++        ]
++    ) {
++        assertEquals(
++            isTemporaryPlayerFailure(
++                withInterstitial(playerResponse(reason), title, reason),
++            ),
++            false,
++        );
++    }
++});
++
++Deno.test("temporary player failure detection recognizes a bare unavailable response", () => {
++    for (
++        const reason of [
++            "Video unavailable",
++            "Video nicht verfügbar",
++            "VIDEO NICHT VERFÜGBAR.",
++        ]
++    ) {
++        assertEquals(isTemporaryPlayerFailure(playerResponse(reason)), true);
++        assertEquals(
++            isTemporaryPlayerFailure(
++                withInterstitial(playerResponse(reason), reason, reason),
++            ),
++            true,
++        );
++    }
++});
++
++Deno.test("temporary player failure detection reads YouTube's current error screen", () => {
++    assertEquals(
++        isTemporaryPlayerFailure(
++            withInterstitial(
++                playerResponse("Video unavailable"),
++                "Video unavailable",
++                "This content isn\u2019t available, try again later.",
++            ),
++        ),
++        true,
++    );
++    // An error screen of an unknown shape leaves the reason readable.
++    const unknown = playerResponse();
++    unknown.data.playabilityStatus!.errorScreen = { somethingNew: {} };
++    assertEquals(isTemporaryPlayerFailure(unknown), true);
++});
++
++Deno.test("temporary player failure detection reads renderer text runs", () => {
++    const response = playerResponse();
++    response.data.playabilityStatus = {
++        status: "ERROR",
++        errorScreen: {
++            playerErrorMessageRenderer: {
++                subreason: {
++                    runs: [{ text: "This content isn't available, " }, {
++                        text: "try again later.",
++                    }],
++                },
++            },
++        },
++    };
++    assertEquals(isTemporaryPlayerFailure(response), true);
++    response.data.playabilityStatus = {
++        status: "ERROR",
++        reason: "This content isn't available.",
++        errorScreen: {
++            playerErrorMessageRenderer: {
++                subreason: { simpleText: "Try again later." },
++            },
++        },
++    };
++    assertEquals(isTemporaryPlayerFailure(response), true);
++});
++
++Deno.test("player recovery rotates the failing API pool and retries the new session", async () => {
++    const previous = session("old");
++    const replacement = session("new");
++    let rotations = 0;
++    let retirements = 0;
++    previous.rotate = () => rotations++;
++    previous.retire = () => retirements++;
++    const recovery = new YoutubeSessionRecovery(
++        previous,
++        () => Promise.resolve(replacement),
++        options(),
++    );
++    const seen: YoutubeSession[] = [];
++    const response = await recovery.player((active) => {
++        seen.push(active);
++        return Promise.resolve(
++            active === previous ? playerResponse() : playerResponse("", "OK"),
++        );
++    });
++    assertEquals(response.data.playabilityStatus?.status, "OK");
++    assertEquals(seen, [previous, replacement]);
++    assertEquals(rotations, 1);
++    assertEquals(retirements, 1);
++});
++
++Deno.test("a bare unavailable response replaces the session and never reaches the viewer", async () => {
++    for (const reason of ["Video unavailable", "Video nicht verfügbar"]) {
++        const previous = session("old");
++        const replacement = session("new");
++        let rotations = 0;
++        let generations = 0;
++        previous.rotate = () => rotations++;
++        const recovery = new YoutubeSessionRecovery(previous, () => {
++            generations++;
++            return Promise.resolve(replacement);
++        }, options());
++        const unavailable = () =>
++            withInterstitial(playerResponse(reason), reason, reason);
++        // The replacement session plays the video.
++        const recovered = await recovery.player((active) =>
++            Promise.resolve(
++                active === previous ? unavailable() : playerResponse("", "OK"),
++            )
++        );
++        assertEquals(recovered.data.playabilityStatus?.status, "OK");
++        assertEquals(recovery.current, replacement);
++        assertEquals(rotations, 1);
++        assertEquals(generations, 1);
++        // Still unavailable within the cooldown: no further generation.
++        const failed = await recovery.player(() =>
++            Promise.resolve(unavailable())
++        );
++        assertEquals(generations, 1);
++        assertEquals(
++            failed.data.playabilityStatus?.reason?.includes(
++                "Companion could not restore",
++            ),
++            true,
++        );
++    }
++});
++
++Deno.test("no usable formats triggers one bounded session refresh and retry", async () => {
++    const previous = session("old");
++    const replacement = session("new");
++    let generations = 0;
++    let requests = 0;
++    previous.rotate = () => {};
++    const recovery = new YoutubeSessionRecovery(previous, () => {
++        generations++;
++        return Promise.resolve(replacement);
++    }, options());
++    const response = await recovery.player(() => {
++        requests++;
++        if (requests === 1) {
++            return Promise.reject(
++                new RetryableYoutubeSessionError(
++                    "No usable playback formats",
++                ),
++            );
++        }
++        return Promise.resolve(playerResponse("", "OK"));
++    });
++    assertEquals(generations, 1);
++    assertEquals(requests, 2);
++    assertEquals(response.data.playabilityStatus?.status, "OK");
++});
++
++Deno.test("player request marks empty formats as retryable but preserves unavailable-video errors", async () => {
++    const config = ConfigSchema.parse({
++        server: { secret_key: "testSecretKey123" },
++    });
++    const makeClient = (responses: ApiResponse[]) => ({
++        session: { player: { signature_timestamp: 1 } },
++        actions: {
++            execute: () => Promise.resolve(responses.shift()!),
++        },
++    } as unknown as Innertube);
++    const noFormats = (): ApiResponse => ({
++        success: true,
++        status_code: 200,
++        data: {
++            playabilityStatus: { status: "OK" },
++            streamingData: {
++                expiresInSeconds: "21540",
++                adaptiveFormats: [{ itag: 18 }],
++                formats: [],
++            },
++        },
++    });
++    const tokenMinter = () => Promise.resolve("content-token");
++
++    const responses = [noFormats(), noFormats(), noFormats(), noFormats()];
++    await assertRejects(
++        () =>
++            youtubePlayerReq(
++                makeClient(responses),
++                "abcdefghijk",
++                config,
++                tokenMinter,
++            ),
++        RetryableYoutubeSessionError,
++        "no usable playback formats",
++    );
++
++    const signatureCipherResponse = noFormats();
++    signatureCipherResponse.data.streamingData!.adaptiveFormats[0]
++        .signatureCipher = "url=https%3A%2F%2Fexample.com%2Fvideo";
++    const fallbackResponses = [
++        noFormats(),
++        noFormats(),
++        noFormats(),
++        noFormats(),
++    ];
++    fallbackResponses[1] = signatureCipherResponse;
++    const result = await youtubePlayerReq(
++        makeClient(fallbackResponses),
++        "abcdefghijk",
++        config,
++        tokenMinter,
++    );
++    assertEquals(
++        result.data.streamingData?.adaptiveFormats[0].signatureCipher,
++        "url=https%3A%2F%2Fexample.com%2Fvideo",
++    );
++
++    const unavailable = {
++        success: true,
++        status_code: 200,
++        data: {
++            playabilityStatus: {
++                status: "ERROR",
++                reason: "This video is unavailable",
++            },
++        },
++    } as ApiResponse;
++    assertEquals(
++        await youtubePlayerReq(
++            makeClient([unavailable]),
++            "abcdefghijk",
++            config,
++            tokenMinter,
++        ),
++        unavailable,
++    );
++});
++
++Deno.test("concurrent player failures share a single refresh", async () => {
++    const previous = session("old");
++    const replacement = session("new");
++    const generated = Promise.withResolvers<YoutubeSession>();
++    const started = Promise.withResolvers<void>();
++    let generations = 0;
++    const recovery = new YoutubeSessionRecovery(previous, () => {
++        generations++;
++        started.resolve();
++        return generated.promise;
++    }, options());
++    const request = (active: YoutubeSession) =>
++        Promise.resolve(
++            active === previous ? playerResponse() : playerResponse("", "OK"),
++        );
++    const first = recovery.player(request);
++    const second = recovery.player(request);
++    await started.promise;
++    assertEquals(generations, 1);
++    generated.resolve(replacement);
++    for (const response of await Promise.all([first, second])) {
++        assertEquals(response.data.playabilityStatus?.status, "OK");
++    }
++    assertEquals(generations, 1);
++});
++
++Deno.test("only requests the current session cannot serve are held for a refresh", async () => {
++    const previous = session("old");
++    const generated = Promise.withResolvers<YoutubeSession>();
++    const started = Promise.withResolvers<void>();
++    const recovery = new YoutubeSessionRecovery(previous, () => {
++        started.resolve();
++        return generated.promise;
++    }, options());
++    let held = true;
++    const failing = recovery.player((active) =>
++        Promise.resolve(
++            active === previous ? playerResponse() : playerResponse("", "OK"),
++        )
++    ).finally(() => held = false);
++    await started.promise;
++    const seen: YoutubeSession[] = [];
++    const healthy = await recovery.player((active) => {
++        seen.push(active);
++        return Promise.resolve(playerResponse("", "OK"));
++    });
++    assertEquals(healthy.data.playabilityStatus?.status, "OK");
++    assertEquals(seen, [previous]);
++    assertEquals(held, true);
++    generated.resolve(session("new"));
++    assertEquals((await failing).data.playabilityStatus?.status, "OK");
++});
++
++Deno.test("a held request outlasts a generation slower than the recovery interval", async () => {
++    const previous = session("old");
++    const recovery = new YoutubeSessionRecovery(previous, async () => {
++        await new Promise((resolve) => setTimeout(resolve, 50));
++        return session("new");
++    }, options(5));
++    const response = await recovery.player((active) =>
++        Promise.resolve(
++            active === previous ? playerResponse() : playerResponse("", "OK"),
++        )
++    );
++    assertEquals(response.data.playabilityStatus?.status, "OK");
++});
++
++Deno.test("a recovery refresh repeats a failed generation for the requests it holds", async () => {
++    const previous = session("old");
++    let generations = 0;
++    const recovery = new YoutubeSessionRecovery(
++        previous,
++        () =>
++            ++generations === 1
++                ? Promise.reject(new Error("Failed to validate PO token"))
++                : Promise.resolve(session("new")),
++        options(),
++    );
++    const response = await recovery.player((active) =>
++        Promise.resolve(
++            active === previous ? playerResponse() : playerResponse("", "OK"),
++        )
++    );
++    assertEquals(response.data.playabilityStatus?.status, "OK");
++    assertEquals(generations, 2);
++});
++
++Deno.test("refreshes that fail or do not help back off instead of looping", async () => {
++    const originalNow = Date.now;
++    let now = 0;
++    Date.now = () => now;
++    try {
++        for (const generationFails of [true, false]) {
++            let refreshes = 0;
++            const generated = (): YoutubeSession => ({
++                ...session("generated"),
++                rotate: () => refreshes++,
++            });
++            const recovery = new YoutubeSessionRecovery(
++                generated(),
++                () =>
++                    generationFails
++                        ? Promise.reject(new Error("No valid token"))
++                        : Promise.resolve(generated()),
++                options(),
++            );
++            const failing = () =>
++                recovery.player(() => Promise.resolve(playerResponse()));
++            await failing();
++            assertEquals(refreshes, 1);
++            // Measured from the end of a refresh, doubling each time.
++            for (const [elapsed, expected] of [[1999, 1], [1, 2], [3999, 2]]) {
++                now += elapsed;
++                await failing();
++                assertEquals(refreshes, expected);
++            }
++            now += 1;
++            await failing();
++            assertEquals(refreshes, 3);
++        }
++    } finally {
++        Date.now = originalNow;
++    }
++});
++
++Deno.test("a refresh that helps resets the backoff", async () => {
++    const originalNow = Date.now;
++    let now = 0;
++    Date.now = () => now;
++    try {
++        let generations = 0;
++        const recovery = new YoutubeSessionRecovery(session("old"), () => {
++            generations++;
++            return Promise.resolve(session("new"));
++        }, options());
++        const failing = () =>
++            recovery.player(() => Promise.resolve(playerResponse()));
++        await failing();
++        now += 2000;
++        const broken = recovery.current;
++        const response = await recovery.player((active) =>
++            Promise.resolve(
++                active === broken ? playerResponse() : playerResponse("", "OK"),
++            )
++        );
++        assertEquals(response.data.playabilityStatus?.status, "OK");
++        assertEquals(generations, 2);
++        now += 1000;
++        await failing();
++        assertEquals(generations, 3);
++    } finally {
++        Date.now = originalNow;
++    }
++});
++
++Deno.test("a generation that never settles is abandoned and does not block later refreshes", async () => {
++    const signals: AbortSignal[] = [];
++    const replacement = session("new");
++    const recovery = new YoutubeSessionRecovery(session("old"), (signal) => {
++        signals.push(signal);
++        return signals.length === 1
++            ? new Promise<YoutubeSession>(() => {})
++            : Promise.resolve(replacement);
++    }, options(1000, 5));
++    const response = await recovery.player(() =>
++        Promise.resolve(playerResponse())
++    );
++    assertEquals(
++        response.data.playabilityStatus?.reason?.includes(
++            "Companion could not restore",
++        ),
++        true,
++    );
++    assertEquals(signals.map((signal) => signal.aborted), [true]);
++    assertEquals(await recovery.refresh(), replacement);
++});
++
++Deno.test("unrelated upstream errors do not trigger a session refresh", async () => {
++    let generations = 0;
++    const recovery = new YoutubeSessionRecovery(session("old"), () => {
++        generations++;
++        return Promise.resolve(session("new"));
++    }, options());
++    await assertRejects(
++        () =>
++            recovery.player(() =>
++                Promise.reject(
++                    new DOMException("Unrelated upstream abort", "AbortError"),
++                )
++            ),
++        DOMException,
++        "Unrelated upstream abort",
++    );
++    assertEquals(generations, 0);
++});
++
++Deno.test("failed session refresh returns a useful error and observes cooldown", async () => {
++    let generations = 0;
++    const recovery = new YoutubeSessionRecovery(session("old"), () => {
++        generations++;
++        return Promise.reject(new Error("Token generation failed"));
++    }, options());
++    for (let request = 0; request < 2; request++) {
++        const response = await recovery.player(() =>
++            Promise.resolve(playerResponse())
++        );
++        assertEquals(response.data.playabilityStatus?.status, "ERROR");
++        assertEquals(
++            response.data.playabilityStatus?.reason?.includes(
++                "Companion could not restore",
++            ),
++            true,
++        );
++        assertEquals(
++            response.data.playabilityStatus?.errorScreen
++                ?.playerErrorMessageRenderer.reason.simpleText,
++            response.data.playabilityStatus?.reason,
++        );
++    }
++    // One refresh: a generation and its two repeats.
++    assertEquals(generations, 3);
++});
++
++Deno.test("disconnecting a player stops waiting without cancelling another waiter", async () => {
++    const previous = session("old");
++    const generated = Promise.withResolvers<YoutubeSession>();
++    const started = Promise.withResolvers<void>();
++    const recovery = new YoutubeSessionRecovery(previous, () => {
++        started.resolve();
++        return generated.promise;
++    }, options());
++    const request = (active: YoutubeSession) =>
++        Promise.resolve(
++            active === previous ? playerResponse() : playerResponse("", "OK"),
++        );
++    const controller = new AbortController();
++    const disconnected = recovery.player(request, controller.signal);
++    const connected = recovery.player(request);
++    await started.promise;
++    controller.abort();
++    await assertRejects(() => disconnected, DOMException);
++    generated.resolve(session("new"));
++    assertEquals((await connected).data.playabilityStatus?.status, "OK");
++});
++
++Deno.test("requests keep using the current session during a scheduled refresh", async () => {
++    const previous = session("old");
++    const replacement = session("new");
++    const generated = Promise.withResolvers<YoutubeSession>();
++    const recovery = new YoutubeSessionRecovery(
++        previous,
++        () => generated.promise,
++        options(),
++    );
++    const scheduled = recovery.refresh();
++    const seen: YoutubeSession[] = [];
++    const request = () =>
++        recovery.player((active) => {
++            seen.push(active);
++            return Promise.resolve(playerResponse("", "OK"));
++        });
++    assertEquals((await request()).data.playabilityStatus?.status, "OK");
++    generated.resolve(replacement);
++    await scheduled;
++    await request();
++    assertEquals(seen, [previous, replacement]);
++});
++
++Deno.test("startup keeps generating until a session is ready", async () => {
++    const minted: YoutubeSession = {
++        ...session("new"),
++        tokenMinter: () => Promise.resolve("token"),
++    };
++    let generations = 0;
++    const recovery = new YoutubeSessionRecovery(
++        session("old"),
++        () =>
++            ++generations <= 7
++                ? Promise.reject(new Error("Failed to validate PO token"))
++                : Promise.resolve(minted),
++        options(),
++    );
++    const reported: number[] = [];
++    await recovery.refreshUntil(
++        (current) => current.tokenMinter !== undefined,
++        (_err, failures) => reported.push(failures),
++        { min: 0, max: 0 },
++    );
++    assertEquals(generations, 8);
++    assertEquals(reported, [1, 2, 3, 4, 5, 6, 7]);
++    assertEquals(recovery.current, minted);
++});
++
++Deno.test("startup stops generating once a scheduled refresh supplied a session", async () => {
++    const minted: YoutubeSession = {
++        ...session("new"),
++        tokenMinter: () => Promise.resolve("token"),
++    };
++    let generations = 0;
++    const recovery = new YoutubeSessionRecovery(
++        session("old"),
++        () =>
++            ++generations === 1
++                ? Promise.reject(new Error("Failed to validate PO token"))
++                : Promise.resolve(minted),
++        options(),
++    );
++    await recovery.refreshUntil(
++        (current) => current.tokenMinter !== undefined,
++        // The scheduled job succeeds while startup waits for its next attempt.
++        () => recovery.refresh(),
++        { min: 5, max: 5 },
++    );
++    assertEquals(generations, 2);
++    assertEquals(recovery.current, minted);
++});
++
++Deno.test("unchanged availability failures do not cause repeated session generation", async () => {
++    let generations = 0;
++    let requests = 0;
++    const recovery = new YoutubeSessionRecovery(session("old"), () => {
++        generations++;
++        return Promise.resolve(session("new"));
++    }, options());
++    const response = await recovery.player(() => {
++        requests++;
++        return Promise.resolve(playerResponse());
++    });
++    assertEquals(response.data.playabilityStatus?.status, "ERROR");
++    assertEquals(generations, 1);
++    assertEquals(requests, 2);
++});
++
++Deno.test("private videos and disabled recovery preserve the original response", async () => {
++    for (const attempts of [0, 2]) {
++        let generations = 0;
++        const recovery = new YoutubeSessionRecovery(session("old"), () => {
++            generations++;
++            return Promise.resolve(session("new"));
++        }, { ...options(), attempts });
++        const original = playerResponse(
++            attempts ? "This video is private" : undefined,
++        );
++        assertEquals(
++            await recovery.player(() => Promise.resolve(original)),
++            original,
++        );
++        assertEquals(generations, 0);
++    }
++});
++
++Deno.test("a late failure from a superseded session reuses the already refreshed session", async () => {
++    const previous = session("old");
++    const replacement = session("new");
++    const delayed = Promise.withResolvers<ApiResponse>();
++    let generations = 0;
++    const recovery = new YoutubeSessionRecovery(previous, () => {
++        generations++;
++        return Promise.resolve(replacement);
++    }, options());
++    const request = recovery.player((active) =>
++        active === previous
++            ? delayed.promise
++            : Promise.resolve(playerResponse("", "OK"))
++    );
++    await recovery.refresh();
++    delayed.resolve(playerResponse());
++    assertEquals((await request).data.playabilityStatus?.status, "OK");
++    assertEquals(generations, 1);
++});
++
++Deno.test("player recovery endpoints hold requests and provide useful fallback responses", async (test) => {
++    const kv = await Deno.openKv(":memory:");
++    const originalMkdir = Deno.mkdir;
++    const originalOpenKv = Object.getOwnPropertyDescriptor(Deno, "openKv")!;
++    Deno.mkdir = () => Promise.resolve();
++    Object.defineProperty(Deno, "openKv", {
++        configurable: true,
++        value: () => Promise.resolve(kv),
++    });
++    const config = ConfigSchema.parse({
++        server: { secret_key: "testSecretKey123", verify_requests: false },
++        cache: { enabled: false },
++        networking: { connection_recovery_attempts: 2 },
++    });
++    const apiSession = (
++        response: ApiResponse,
++        token: string,
++    ): YoutubeSession => ({
++        innertubeClient: {
++            session: {},
++            actions: {
++                execute: (
++                    _path: string,
++                    options: {
++                        serviceIntegrityDimensions: { poToken: string };
++                    },
++                ) => {
++                    assertEquals(
++                        options.serviceIntegrityDimensions.poToken,
++                        token,
++                    );
++                    return Promise.resolve(response);
++                },
++            },
++        } as unknown as Innertube,
++        tokenMinter: () => Promise.resolve(token),
++    });
++    const makeApp = (recovery: YoutubeSessionRecovery) => {
++        const app = new Hono<{ Variables: HonoVariables }>();
++        app.use("*", async (context, next) => {
++            context.set("config", config);
++            context.set("innertubeClient", recovery.current.innertubeClient);
++            context.set("tokenMinter", recovery.current.tokenMinter);
++            context.set("metrics", undefined);
++            context.set("sessionRecovery", recovery);
++            await next();
++        });
++        app.route("/youtubei/v1", player);
++        app.route("/latest_version", latestVersion);
++        app.route("/api/manifest/dash/id", dashManifest);
++        app.route("/api/v1/captions", captions);
++        return app;
++    };
++    const playerRequest = async (app: ReturnType<typeof makeApp>) =>
++        await app.request("/youtubei/v1/player", {
++            method: "POST",
++            headers: { "content-type": "application/json" },
++            body: JSON.stringify({ videoId: "jNQXAC9IVRw" }),
++        });
++    try {
++        await test.step("in-flight player requests on the shared pool finish during a refresh", async () => {
++            const originalFetch = globalThis.fetch;
++            const fetchClient = getFetchClient(config);
++            const requestsStarted = Promise.withResolvers<void>();
++            const refreshStarted = Promise.withResolvers<void>();
++            const generated = Promise.withResolvers<YoutubeSession>();
++            const inFlight: {
++                signal: AbortSignal;
++                respond: (response: Response) => void;
++            }[] = [];
++            let calls = 0;
++            let generations = 0;
++            globalThis.fetch = (_input, init) => {
++                if (++calls <= 2) {
++                    const { promise, resolve } = Promise.withResolvers<
++                        Response
++                    >();
++                    inFlight.push({ signal: init!.signal!, respond: resolve });
++                    if (calls === 2) requestsStarted.resolve();
++                    return promise;
++                }
++                return Promise.resolve(
++                    new Response(JSON.stringify(playerResponse().data)),
++                );
++            };
++            const previous: YoutubeSession = {
++                innertubeClient: {
++                    session: {},
++                    actions: {
++                        execute: async () => {
++                            const response = await fetchClient(
++                                "https://example.com/player",
++                                { method: "POST" },
++                            );
++                            return {
++                                success: true,
++                                status_code: response.status,
++                                data: await response.json(),
++                            };
++                        },
++                    },
++                } as unknown as Innertube,
++                tokenMinter: () => Promise.resolve("old-token"),
++                rotate: fetchClient.rotate,
++                retire: fetchClient.retire,
++            };
++            const recovery = new YoutubeSessionRecovery(previous, () => {
++                generations++;
++                refreshStarted.resolve();
++                return generated.promise;
++            }, options());
++            try {
++                const app = makeApp(recovery);
++                const waiting = Promise.all([
++                    playerRequest(app),
++                    playerRequest(app),
++                ]);
++                await requestsStarted.promise;
++                const triggering = playerRequest(app);
++                await refreshStarted.promise;
++                for (const { signal, respond } of inFlight) {
++                    assertEquals(signal.aborted, false);
++                    respond(
++                        new Response(
++                            JSON.stringify(playerResponse("", "OK").data),
++                        ),
++                    );
++                }
++                const served = await waiting;
++                generated.resolve(
++                    apiSession(playerResponse("", "OK"), "fresh-token"),
++                );
++                for (const response of [...served, await triggering]) {
++                    assertEquals(response.status, 200);
++                    assertEquals(
++                        (await response.json()).playabilityStatus.status,
++                        "OK",
++                    );
++                }
++                assertEquals(calls, 3);
++                assertEquals(generations, 1);
++            } finally {
++                fetchClient.close();
++                globalThis.fetch = originalFetch;
++            }
++        });
++        await test.step("player response waits and retries using the replacement session", async () => {
++            const generated = Promise.withResolvers<YoutubeSession>();
++            const started = Promise.withResolvers<void>();
++            const replacement = apiSession(
++                playerResponse("", "OK"),
++                "fresh-token",
++            );
++            const recovery = new YoutubeSessionRecovery(
++                apiSession(playerResponse(), "old-token"),
++                () => {
++                    started.resolve();
++                    return generated.promise;
++                },
++                options(),
++            );
++            let served = false;
++            const pending = playerRequest(makeApp(recovery)).then(
++                (response) => {
++                    served = true;
++                    return response;
++                },
++            );
++            await started.promise;
++            assertEquals(served, false);
++            generated.resolve(replacement);
++            const response = await pending;
++            assertEquals(response.status, 200);
++            assertEquals(
++                (await response.json()).playabilityStatus.status,
++                "OK",
++            );
++        });
++        await test.step("failed refresh returns player-shaped explanatory text", async () => {
++            const recovery = new YoutubeSessionRecovery(
++                apiSession(playerResponse(), "old-token"),
++                () => Promise.reject(new Error("No valid token")),
++                options(),
++            );
++            const response = await playerRequest(makeApp(recovery));
++            assertEquals(response.status, 200);
++            const data = await response.json();
++            assertEquals(data.playabilityStatus.status, "ERROR");
++            assertEquals(
++                data.playabilityStatus.reason.includes(
++                    "Companion could not restore",
++                ),
++                true,
++            );
++            assertEquals(
++                data.playabilityStatus.errorScreen.playerErrorMessageRenderer
++                    .reason.simpleText,
++                data.playabilityStatus.reason,
++            );
++        });
++        await test.step("held captions request mints its token with the replacement session", async () => {
++            const withCaptions = playerResponse("", "OK");
++            withCaptions.data.captions = {
++                playerCaptionsTracklistRenderer: {
++                    captionTracks: [{
++                        baseUrl: "https://www.youtube.com/api/timedtext?v=x",
++                        name: { simpleText: "English" },
++                        vssId: ".en",
++                        languageCode: "en",
++                        isTranslatable: false,
++                    }],
++                },
++            };
++            const replacement = apiSession(withCaptions, "fresh-token");
++            const fetched: string[] = [];
++            Object.assign(replacement.innertubeClient.session, {
++                context: { client: { clientName: "WEB" } },
++                http: {
++                    fetch: (url: URL) => {
++                        fetched.push(url.searchParams.get("pot")!);
++                        return Promise.resolve(new Response("WEBVTT\n"));
++                    },
++                },
++            });
++            const previous = apiSession(playerResponse(), "old-token");
++            const recovery = new YoutubeSessionRecovery(
++                previous,
++                () => {
++                    // Its worker is terminated once the replacement is ready.
++                    previous.tokenMinter = () => new Promise(() => {});
++                    return Promise.resolve(replacement);
++                },
++                options(),
++            );
++            const response = await makeApp(recovery).request(
++                "/api/v1/captions/jNQXAC9IVRw?lang=en",
++            );
++            assertEquals(response.status, 200);
++            assertEquals((await response.text()).startsWith("WEBVTT"), true);
++            assertEquals(fetched, ["fresh-token"]);
++        });
++        await test.step("bot check reaches every endpoint as a companion error", async () => {
++            const app = makeApp(
++                new YoutubeSessionRecovery(
++                    apiSession(botCheck(), "token"),
++                    () => Promise.reject(new Error("unused")),
++                    options(),
++                ),
++            );
++            const response = await playerRequest(app);
++            assertEquals(response.status, 200);
++            const { playabilityStatus } = await response.json();
++            assertEquals(playabilityStatus.status, "ERROR");
++            assertEquals(
++                playabilityStatus.errorScreen.playerErrorMessageRenderer
++                    .subreason.simpleText,
++                playabilityStatus.reason,
++            );
++            for (
++                const path of [
++                    "/latest_version?id=jNQXAC9IVRw&itag=18",
++                    "/api/manifest/dash/id/jNQXAC9IVRw",
++                    "/api/v1/captions/jNQXAC9IVRw",
++                ]
++            ) {
++                const failed = await app.request(path);
++                assertEquals(failed.status, 503);
++                assertEquals(await failed.text(), playabilityStatus.reason);
++            }
++        });
++        for (
++            const path of [
++                "/latest_version?id=jNQXAC9IVRw&itag=18",
++                "/api/manifest/dash/id/jNQXAC9IVRw",
++                "/api/v1/captions/jNQXAC9IVRw",
++            ]
++        ) {
++            await test.step(`${path} returns readable 503 after failed refresh`, async () => {
++                const recovery = new YoutubeSessionRecovery(
++                    apiSession(playerResponse(), "old-token"),
++                    () => Promise.reject(new Error("No valid token")),
++                    options(),
++                );
++                const response = await makeApp(recovery).request(path);
++                assertEquals(response.status, 503);
++                assertEquals(
++                    (await response.text()).includes(
++                        "Companion could not restore",
++                    ),
++                    true,
++                );
++            });
++        }
++    } finally {
++        Deno.mkdir = originalMkdir;
++        Object.defineProperty(Deno, "openKv", originalOpenKv);
++        kv.close();
++    }
++});
+-- 
+2.56.1
+

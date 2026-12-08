@@ -1,7 +1,10 @@
-From a2a40c601d5fb828a803f732f4b2fd9a2337d6ae Mon Sep 17 00:00:00 2001
+From 53d7e162bf0e9f869bf0c28b44bc8cdd5f0aecaf Mon Sep 17 00:00:00 2001
 From: =?UTF-8?q?L=C3=A9on=20Tiek=C3=B6tter?= <leon@tiekoetter.com>
 Date: Fri, 27 Nov 2026 22:23:17 +0100
-Subject: [PATCH] Respect disable_logs for request diagnostics
+Subject: [PATCH] Reduce player fallback logs and respect disable_logs
+
+Log a player client fallback only when no fallback client supplied usable
+adaptive formats, instead of on every request that needs one.
 
 server.disable_logs only replaced the request logger, so upstream playback
 error messages and the fallback warning that names the requested video
@@ -12,14 +15,14 @@ Recovery warnings carry no request data and are unchanged.
 Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
 ---
  config/config.example.toml               |  2 +
- src/lib/helpers/youtubePlayerReq.ts      |  2 +-
+ src/lib/helpers/youtubePlayerReq.ts      | 13 ++++---
  src/routes/videoPlaybackProxy.ts         |  7 ++--
  src/tests/connectionRotation_test.ts     | 37 +++++++++++++++++++
  src/tests/youtubeSessionRecovery_test.ts | 47 ++++++++++++++++++++++++
- 5 files changed, 91 insertions(+), 4 deletions(-)
+ 5 files changed, 97 insertions(+), 9 deletions(-)
 
 diff --git a/config/config.example.toml b/config/config.example.toml
-index eefe72e..7b79970 100644
+index ad80995..fd3b2a7 100644
 --- a/config/config.example.toml
 +++ b/config/config.example.toml
 @@ -23,6 +23,8 @@
@@ -32,18 +35,46 @@ index eefe72e..7b79970 100644
  # # Query parameters to encrypt
  # # pot: potoken
 diff --git a/src/lib/helpers/youtubePlayerReq.ts b/src/lib/helpers/youtubePlayerReq.ts
-index f91f653..dc3ff35 100644
+index 000d53d..dc3ff35 100644
 --- a/src/lib/helpers/youtubePlayerReq.ts
 +++ b/src/lib/helpers/youtubePlayerReq.ts
-@@ -106,7 +106,7 @@ export const youtubePlayerReq = async (
+@@ -71,19 +71,14 @@ export const youtubePlayerReq = async (
+         youtubePlayerResponse.data.streamingData.adaptiveFormats[0]?.url ===
+             undefined
+     ) {
+-        console.log(
+-            "[WARNING] No URLs found for adaptive formats. Falling back to other YT clients.",
+-        );
+         const innertubeClientsTypeFallback = [
+             "TV_SIMPLY",
+             "ANDROID_VR",
+             "MWEB",
+         ];
++        let fallbackSucceeded = false;
+ 
+         for await (const innertubeClientType of innertubeClientsTypeFallback) {
+-            console.log(
+-                `[WARNING] Trying fallback YT client ${innertubeClientType}`,
+-            );
+             const youtubePlayerResponseFallback = await callWatchEndpoint(
+                 videoId,
+                 innertubeClient,
+@@ -107,9 +102,15 @@ export const youtubePlayerReq = async (
+                 youtubePlayerResponse.data.streamingData.adaptiveFormats =
+                     youtubePlayerResponseFallback.data.streamingData
+                         .adaptiveFormats;
++                fallbackSucceeded = true;
                  break;
              }
          }
--        if (!fallbackSucceeded) {
 +        if (!fallbackSucceeded && !config.server.disable_logs) {
-             console.warn(
-                 `[WARNING] No fallback YT client supplied usable adaptive formats for video: ${videoId}`,
-             );
++            console.warn(
++                `[WARNING] No fallback YT client supplied usable adaptive formats for video: ${videoId}`,
++            );
++        }
+     }
+ 
+     const streamingData = youtubePlayerResponse.data.streamingData;
 diff --git a/src/routes/videoPlaybackProxy.ts b/src/routes/videoPlaybackProxy.ts
 index 0d96a90..ec7e8a7 100644
 --- a/src/routes/videoPlaybackProxy.ts
@@ -84,10 +115,10 @@ index 0d96a90..ec7e8a7 100644
                          "[ERROR] googlevideo chunk streaming failed:",
                          err,
 diff --git a/src/tests/connectionRotation_test.ts b/src/tests/connectionRotation_test.ts
-index 1e59b52..fb7e007 100644
+index 30fb6b8..773518f 100644
 --- a/src/tests/connectionRotation_test.ts
 +++ b/src/tests/connectionRotation_test.ts
-@@ -549,6 +549,43 @@ Deno.test("playback reports exhausted pre-header connection failures as 502", as
+@@ -546,6 +546,43 @@ Deno.test("playback reports exhausted pre-header connection failures as 502", as
      });
  });
  
@@ -132,10 +163,10 @@ index 1e59b52..fb7e007 100644
      let posts = 0;
      await withNetworkMock((_input, init) => {
 diff --git a/src/tests/youtubeSessionRecovery_test.ts b/src/tests/youtubeSessionRecovery_test.ts
-index 90cf7d5..539b6dc 100644
+index da1e7d8..31fcdea 100644
 --- a/src/tests/youtubeSessionRecovery_test.ts
 +++ b/src/tests/youtubeSessionRecovery_test.ts
-@@ -256,6 +256,53 @@ Deno.test("player request marks empty formats as retryable but preserves unavail
+@@ -394,6 +394,53 @@ Deno.test("player request marks empty formats as retryable but preserves unavail
      );
  });
  

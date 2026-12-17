@@ -1,0 +1,104 @@
+From 85b9267d05ec3d8e1023aaf4027ec6c8e835e18c Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?L=C3=A9on=20Tiek=C3=B6tter?= <leon@tiekoetter.com>
+Date: Thu, 17 Dec 2026 04:22:49 +0100
+Subject: [PATCH] Keep Botguard away from a zero offset from UTC
+
+Botguard reports the timezone of the runtime it is executed in. When that
+timezone has no offset from UTC, the integrity token it obtains is
+flagged and googlevideo refuses the PO tokens minted from it, so
+validation fails for almost every generation. A container runs in UTC
+unless TZ is set, which makes this the default state of a Docker
+deployment. See iv-org/invidious-companion#413 and
+Brainicism/bgutil-ytdlp-pot-provider#285.
+
+The offset is what counts, not the name of the timezone or the location
+of the address: Europe/London and Atlantic/Reykjavik fail like UTC,
+while America/New_York, Asia/Tokyo and Etc/GMT-1 work from the same
+address. It is independent of the network. Deno's own navigator still
+produces flagged tokens with a working timezone, so the jsdom navigator
+stays required.
+
+Before Botguard runs, switch to America/New_York when the offset is
+zero. A timezone with an offset, set through TZ, is left alone. The
+check is repeated for every generation, so a timezone that only reaches
+a zero offset in winter is covered too.
+
+TZ is changed for the whole process. Workers started afterwards inherit
+it; the main thread keeps its offset, which it does not use.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ src/lib/jobs/worker.ts   | 15 +++++++++++++++
+ src/tests/worker_test.ts | 24 +++++++++++++++++++++++-
+ 2 files changed, 38 insertions(+), 1 deletion(-)
+
+diff --git a/src/lib/jobs/worker.ts b/src/lib/jobs/worker.ts
+index f861956..48c1e85 100644
+--- a/src/lib/jobs/worker.ts
++++ b/src/lib/jobs/worker.ts
+@@ -149,6 +149,20 @@ export function exposeBrowserGlobals(dom: JSDOM) {
+     });
+ }
+ 
++const FALLBACK_TIME_ZONE = "America/New_York";
++
++// Botguard reports the runtime's timezone. Without an offset from UTC, which
++// is what a container has by default, the integrity token it obtains is
++// flagged and googlevideo refuses the PO tokens minted from it.
++export function avoidZeroUtcOffset() {
++    if (new Date().getTimezoneOffset() !== 0) return;
++    // Applies to the whole process: workers started later inherit it.
++    Deno.env.set("TZ", FALLBACK_TIME_ZONE);
++    console.log(
++        `[INFO] The timezone has no offset from UTC, which makes YouTube reject the PO tokens. Using ${FALLBACK_TIME_ZONE} for the process; set TZ to choose another timezone.`,
++    );
++}
++
+ async function setup(
+     { fetchImpl, innertubeClientCookies }: {
+         fetchImpl: FetchFunction;
+@@ -180,6 +194,7 @@ async function setup(
+     );
+ 
+     exposeBrowserGlobals(dom);
++    avoidZeroUtcOffset();
+ 
+     const challengeResponse = await innertubeClient.getAttestationChallenge(
+         "ENGAGEMENT_TYPE_UNBOUND",
+diff --git a/src/tests/worker_test.ts b/src/tests/worker_test.ts
+index 51ec111..432fba8 100644
+--- a/src/tests/worker_test.ts
++++ b/src/tests/worker_test.ts
+@@ -1,6 +1,28 @@
+ import { assertEquals } from "./deps.ts";
+ import { JSDOM } from "jsdom";
+-import { exposeBrowserGlobals } from "../lib/jobs/worker.ts";
++import {
++    avoidZeroUtcOffset,
++    exposeBrowserGlobals,
++} from "../lib/jobs/worker.ts";
++
++Deno.test("Botguard does not run without an offset from UTC", () => {
++    const original = Deno.env.get("TZ");
++    try {
++        Deno.env.set("TZ", "UTC");
++        avoidZeroUtcOffset();
++        assertEquals(new Date().getTimezoneOffset() !== 0, true);
++
++        Deno.env.set("TZ", "Asia/Tokyo");
++        avoidZeroUtcOffset();
++        assertEquals(Deno.env.get("TZ"), "Asia/Tokyo");
++    } finally {
++        if (original === undefined) {
++            Deno.env.delete("TZ");
++        } else {
++            Deno.env.set("TZ", original);
++        }
++    }
++});
+ 
+ Deno.test("Botguard sees the DOM's navigator instead of Deno's", () => {
+     const names = ["window", "document", "origin", "navigator"];
+-- 
+2.56.1
+

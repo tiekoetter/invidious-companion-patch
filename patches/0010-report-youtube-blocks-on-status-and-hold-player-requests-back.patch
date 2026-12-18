@@ -1,0 +1,690 @@
+From d8d6aab3b86d528abb3639df2d2036d24b2d16d6 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?L=C3=A9on=20Tiek=C3=B6tter?= <leon@tiekoetter.com>
+Date: Fri, 18 Dec 2026 01:24:28 +0100
+Subject: [PATCH] Report YouTube blocks on /status and hold player requests
+ back
+
+When YouTube refuses an instance, its API answers every request with 403
+("We're sorry... your computer or network may be sending automated
+queries") or with its bot check. Companion forwarded every player request
+all the same: the 403 was passed on as a 500 and never counted as a
+problem of the session. The viewers' players retry, so a refused instance
+sends more to YouTube than a working one. In the case that was observed
+closely, a refusal that had lasted three hours ended twenty minutes after
+the instance stopped forwarding requests, and returned within three
+minutes of it forwarding them again.
+
+Keep track of whether YouTube refuses the instance:
+
+- Three player requests in a row that are refused, by a 403 or 429 from
+  the API or by the bot check, mark the instance as blocked. A single
+  refusal can be down to one video or address, and any answer about a
+  video starts the count over.
+- A failed session generation marks it as blocked only while there is no
+  session to serve requests with. Generations also fail for reasons of
+  their own, and a failed scheduled refresh must not take a working
+  instance out of service.
+- A generated session ends the block: its validation had a player request
+  and a stream accepted.
+
+While blocked, the player, latest version, DASH manifest and captions
+routes answer with a companion error, the last three as a readable 503,
+without asking YouTube. Cached player responses are still served. The
+request that hits a 403 gets the same answer instead of a 500. Companion
+generates a session at once, because a fresh one is sometimes all it
+takes, and then once a minute until one succeeds; the scheduled refresh
+keeps running.
+
+GET /status, next to /healthz and outside the base path, reports
+{"blocked": ..., "blockedCount": ...} as the companion of the NerdVPN
+Invidious fork does, for the frontend's backend check
+(check_backends_path: /status). blockedCount counts the refusals of the
+current block: the block itself and every generation that fails during
+it. /healthz is unchanged and answers OK while the process runs.
+
+Blocks are tracked for sessions with a PO token only, the default. A
+session without one is not validated when it is generated, so nothing
+could tell when a block is over; OAuth sessions are never regenerated.
+There /status reports that the instance is not blocked.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ src/lib/helpers/companionStatus.ts           | 79 ++++++++++++++++
+ src/lib/helpers/youtubePlayerHandling.ts     | 51 ++++++++---
+ src/lib/helpers/youtubeSessionRecovery.ts    | 11 ++-
+ src/lib/types/HonoVariables.ts               |  2 +
+ src/main.ts                                  | 49 ++++++++--
+ src/routes/index.ts                          |  2 +
+ src/routes/invidious_routes/captions.ts      |  1 +
+ src/routes/invidious_routes/dashManifest.ts  |  1 +
+ src/routes/invidious_routes/latestVersion.ts |  1 +
+ src/routes/status.ts                         | 19 ++++
+ src/routes/youtube_api_routes/player.ts      |  1 +
+ src/tests/companionStatus_test.ts            | 60 +++++++++++++
+ src/tests/youtubeSessionRecovery_test.ts     | 94 +++++++++++++++++++-
+ 13 files changed, 350 insertions(+), 21 deletions(-)
+ create mode 100644 src/lib/helpers/companionStatus.ts
+ create mode 100644 src/routes/status.ts
+ create mode 100644 src/tests/companionStatus_test.ts
+
+diff --git a/src/lib/helpers/companionStatus.ts b/src/lib/helpers/companionStatus.ts
+new file mode 100644
+index 0000000..624b55e
+--- /dev/null
++++ b/src/lib/helpers/companionStatus.ts
+@@ -0,0 +1,79 @@
++// A single refused player request can be down to one video or address; a
++// run of them without an answer in between is YouTube refusing the instance.
++const REFUSALS_BEFORE_BLOCKED = 3;
++
++// The API answers a client it takes for a bot with 403 ("We're sorry... your
++// computer or network may be sending automated queries") or 429.
++export function isYoutubeRefusal(err: unknown): boolean {
++    return err instanceof Error &&
++        /^Request to .* failed with status code (?:403|429)$/.test(
++            err.message,
++        );
++}
++
++// Whether YouTube currently refuses this instance, as the Invidious frontend
++// polls it on /status. While it does, player requests are answered without
++// asking YouTube: forwarding them keeps the refusal alive.
++export class CompanionStatus {
++    #blocked = false;
++    #blockedCount = 0;
++    #refusals = 0;
++
++    // `recover` has to keep generating sessions until one succeeds, which is
++    // the only thing that ends a block.
++    constructor(private readonly recover: () => void = () => {}) {}
++
++    get blocked(): boolean {
++        return this.#blocked;
++    }
++
++    // Refusals seen during the current block. The frontend takes a count
++    // that went down for a restarted companion.
++    get blockedCount(): number {
++        return this.#blockedCount;
++    }
++
++    // YouTube answered a player request, whatever it said about the video.
++    served() {
++        this.#refusals = 0;
++    }
++
++    // YouTube refused a player request: with an HTTP error or its bot check.
++    refused() {
++        if (this.#blocked || ++this.#refusals < REFUSALS_BEFORE_BLOCKED) {
++            return;
++        }
++        this.#block();
++        this.recover();
++    }
++
++    // A generated session has had a player request and a stream accepted.
++    sessionGenerated() {
++        this.#refusals = 0;
++        if (!this.#blocked) return;
++        this.#blocked = false;
++        this.#blockedCount = 0;
++        console.log(
++            "[INFO] YouTube accepts this instance again, forwarding player requests",
++        );
++    }
++
++    // Generations also fail for reasons of their own, so a failed one counts
++    // only when nothing else can tell: without a session to serve requests
++    // with, or as another refusal during a block.
++    sessionGenerationFailed(canServe: boolean) {
++        if (this.#blocked) {
++            this.#blockedCount++;
++        } else if (!canServe) {
++            this.#block();
++        }
++    }
++
++    #block() {
++        this.#blocked = true;
++        this.#blockedCount = 1;
++        console.warn(
++            "[WARN] YouTube refuses this instance, holding player requests back until a session can be generated again",
++        );
++    }
++}
+diff --git a/src/lib/helpers/youtubePlayerHandling.ts b/src/lib/helpers/youtubePlayerHandling.ts
+index 4be56e4..5ea0427 100644
+--- a/src/lib/helpers/youtubePlayerHandling.ts
++++ b/src/lib/helpers/youtubePlayerHandling.ts
+@@ -19,9 +19,12 @@ const { youtubePlayerReq } = await import(youtubePlayerReqLocation);
+ import type { Config } from "./config.ts";
+ import { getKv } from "./kv.ts";
+ import {
++    companionErrorMessage,
+     explainYoutubeBlock,
++    youtubeRefusalError,
+     type YoutubeSessionRecovery,
+ } from "./youtubeSessionRecovery.ts";
++import { type CompanionStatus, isYoutubeRefusal } from "./companionStatus.ts";
+ 
+ export const youtubePlayerParsing = async ({
+     innertubeClient,
+@@ -31,6 +34,7 @@ export const youtubePlayerParsing = async ({
+     metrics,
+     overrideCache = false,
+     sessionRecovery,
++    companionStatus,
+     signal,
+ }: {
+     innertubeClient: Innertube;
+@@ -40,6 +44,9 @@ export const youtubePlayerParsing = async ({
+     metrics: Metrics | undefined;
+     overrideCache?: boolean;
+     sessionRecovery?: YoutubeSessionRecovery;
++    // Left out by the validation of a new session, which has to reach
++    // YouTube during a block and reports its outcome itself.
++    companionStatus?: CompanionStatus;
+     signal?: AbortSignal;
+ }): Promise<object> => {
+     const cacheEnabled = overrideCache ? false : config.cache.enabled;
+@@ -51,25 +58,37 @@ export const youtubePlayerParsing = async ({
+     if (videoCached != null && cacheEnabled) {
+         return JSON.parse(new TextDecoder().decode(decompress(videoCached)));
+     } else {
+-        const youtubePlayerResponse: ApiResponse = sessionRecovery
+-            ? await sessionRecovery.player((session) => {
+-                innertubeClient = session.innertubeClient;
+-                return youtubePlayerReq(
++        if (companionStatus?.blocked) {
++            return { playabilityStatus: youtubeRefusalError() };
++        }
++        let youtubePlayerResponse: ApiResponse;
++        try {
++            youtubePlayerResponse = sessionRecovery
++                ? await sessionRecovery.player((session) => {
++                    innertubeClient = session.innertubeClient;
++                    return youtubePlayerReq(
++                        innertubeClient,
++                        videoId,
++                        config,
++                        session.tokenMinter ?? tokenMinter,
++                    );
++                }, signal)
++                : await youtubePlayerReq(
+                     innertubeClient,
+                     videoId,
+                     config,
+-                    session.tokenMinter ?? tokenMinter,
++                    tokenMinter,
+                 );
+-            }, signal)
+-            : await youtubePlayerReq(
+-                innertubeClient,
+-                videoId,
+-                config,
+-                tokenMinter,
+-            );
++        } catch (err) {
++            if (!companionStatus || !isYoutubeRefusal(err)) throw err;
++            companionStatus.refused();
++            return { playabilityStatus: youtubeRefusalError() };
++        }
+         const videoData = youtubePlayerResponse.data;
+ 
+         if (videoData.playabilityStatus?.status === "ERROR") {
++            // An answer about the video, unless companion wrote it itself.
++            if (!companionErrorMessage(videoData)) companionStatus?.served();
+             return videoData;
+         }
+ 
+@@ -162,6 +181,7 @@ export const youtubePlayerParsing = async ({
+         }))(videoData);
+ 
+         if (videoData.playabilityStatus?.status == "OK") {
++            companionStatus?.served();
+             metrics?.innertubeSuccessfulRequest.inc();
+             if (cacheEnabled) {
+                 (async () => {
+@@ -181,7 +201,12 @@ export const youtubePlayerParsing = async ({
+         } else {
+             metrics?.checkInnertubeResponse(videoData);
+             const blocked = explainYoutubeBlock(videoData.playabilityStatus);
+-            if (blocked) videoOnlyNecessaryInfo.playabilityStatus = blocked;
++            if (blocked) {
++                videoOnlyNecessaryInfo.playabilityStatus = blocked;
++                companionStatus?.refused();
++            } else {
++                companionStatus?.served();
++            }
+         }
+ 
+         return videoOnlyNecessaryInfo;
+diff --git a/src/lib/helpers/youtubeSessionRecovery.ts b/src/lib/helpers/youtubeSessionRecovery.ts
+index c1f860c..b9d3034 100644
+--- a/src/lib/helpers/youtubeSessionRecovery.ts
++++ b/src/lib/helpers/youtubeSessionRecovery.ts
+@@ -42,6 +42,8 @@ const FAILED_MESSAGE =
+     "Companion could not restore its YouTube connection. Please try again shortly.";
+ const BLOCKED_MESSAGE =
+     "Companion error: YouTube temporarily refused this instance's request, so the video could not be loaded. This is a problem on the server; you do not need to sign in or change anything. Trying again in a few seconds or minutes should be enough.";
++const REFUSED_MESSAGE =
++    "Companion error: YouTube is refusing this instance at the moment, so the video could not be loaded. This is a problem on the server; you do not need to sign in or change anything. Companion keeps checking and resumes by itself; another backend may work meanwhile.";
+ const MAX_RECOVERY_INTERVAL_MS = 5 * 60_000;
+ 
+ const normalise = (text: string) =>
+@@ -71,11 +73,18 @@ export function companionErrorMessage(data: unknown): string | undefined {
+     }).safeParse(data);
+     if (!parsed.success) return;
+     const { reason } = parsed.data.playabilityStatus;
+-    return reason === FAILED_MESSAGE || reason.startsWith(BLOCKED_MESSAGE)
++    return reason === FAILED_MESSAGE || reason === REFUSED_MESSAGE ||
++            reason.startsWith(BLOCKED_MESSAGE)
+         ? reason
+         : undefined;
+ }
+ 
++// The answer to player requests that are not sent while YouTube refuses the
++// instance, and to the ones that found out.
++export function youtubeRefusalError() {
++    return companionError(REFUSED_MESSAGE);
++}
++
+ // YouTube's bot check is aimed at companion. Passed on as it is, it reads
+ // as an instruction to the viewer, who can neither sign in here nor fix it.
+ // Age-restricted and private videos also answer LOGIN_REQUIRED and are left
+diff --git a/src/lib/types/HonoVariables.ts b/src/lib/types/HonoVariables.ts
+index d504d24..81d1167 100644
+--- a/src/lib/types/HonoVariables.ts
++++ b/src/lib/types/HonoVariables.ts
+@@ -3,6 +3,7 @@ import type { TokenMinter } from "../jobs/potoken.ts";
+ import type { Config } from "../helpers/config.ts";
+ import { Metrics } from "../helpers/metrics.ts";
+ import type { YoutubeSessionRecovery } from "../helpers/youtubeSessionRecovery.ts";
++import type { CompanionStatus } from "../helpers/companionStatus.ts";
+ 
+ export type HonoVariables = {
+     innertubeClient: Innertube;
+@@ -10,4 +11,5 @@ export type HonoVariables = {
+     tokenMinter: TokenMinter | undefined;
+     metrics: Metrics | undefined;
+     sessionRecovery?: YoutubeSessionRecovery;
++    companionStatus?: CompanionStatus;
+ };
+diff --git a/src/main.ts b/src/main.ts
+index 72e3a88..e4df2bb 100644
+--- a/src/main.ts
++++ b/src/main.ts
+@@ -12,7 +12,11 @@ const config = await parseConfig();
+ import { Metrics } from "./lib/helpers/metrics.ts";
+ import { PLAYER_ID } from "./constants.ts";
+ import { jsInterpreter } from "./lib/helpers/jsInterpreter.ts";
+-import { YoutubeSessionRecovery } from "./lib/helpers/youtubeSessionRecovery.ts";
++import {
++    type YoutubeSession,
++    YoutubeSessionRecovery,
++} from "./lib/helpers/youtubeSessionRecovery.ts";
++import { CompanionStatus } from "./lib/helpers/companionStatus.ts";
+ 
+ const args = parseArgs(Deno.args);
+ 
+@@ -81,11 +85,9 @@ const innertubeClient = await Innertube.create({
+     player_id: PLAYER_ID,
+ });
+ 
+-const sessionRecovery = new YoutubeSessionRecovery({
+-    innertubeClient,
+-    rotate: () => initialFetchClient.rotate?.(),
+-    retire: () => initialFetchClient.retire?.(),
+-}, async (signal) => {
++const generateSession = async (
++    signal: AbortSignal,
++): Promise<YoutubeSession> => {
+     if (innertubeClientJobPoTokenEnabled) {
+         return await poTokenGenerate(config, metrics, signal);
+     }
+@@ -109,6 +111,39 @@ const sessionRecovery = new YoutubeSessionRecovery({
+         fetchClient.close?.();
+         throw err;
+     }
++};
++
++// Only a session with a PO token is validated against YouTube when it is
++// generated, and only that can tell when a block is over.
++const tracksYoutubeBlocks = !innertubeClientOauthEnabled &&
++    innertubeClientJobPoTokenEnabled;
++
++const companionStatus = new CompanionStatus(() => {
++    // At once, because a fresh session is sometimes all it takes, then once
++    // a minute. The scheduled refresh keeps running and may get there first.
++    sessionRecovery.refreshUntil(
++        () => !companionStatus.blocked,
++        () => metrics?.potokenGenerationFailure.inc(),
++        { min: 60_000, max: 60_000 },
++    );
++});
++
++const sessionRecovery = new YoutubeSessionRecovery({
++    innertubeClient,
++    rotate: () => initialFetchClient.rotate?.(),
++    retire: () => initialFetchClient.retire?.(),
++}, async (signal) => {
++    if (!tracksYoutubeBlocks) return await generateSession(signal);
++    try {
++        const session = await generateSession(signal);
++        companionStatus.sessionGenerated();
++        return session;
++    } catch (err) {
++        companionStatus.sessionGenerationFailed(
++            sessionRecovery.current.tokenMinter !== undefined,
++        );
++        throw err;
++    }
+ }, {
+     attempts: config.networking.connection_recovery_attempts,
+     timeoutMs: config.networking.connection_recovery_timeout_ms,
+@@ -189,6 +224,7 @@ companionApp.use("*", async (c, next) => {
+             ? sessionRecovery
+             : undefined,
+     );
++    c.set("companionStatus", tracksYoutubeBlocks ? companionStatus : undefined);
+     c.set("config", config);
+     c.set("metrics", metrics);
+     await next();
+@@ -197,6 +233,7 @@ companionRoutes(companionApp, config);
+ 
+ app.use("*", async (c, next) => {
+     c.set("metrics", metrics);
++    c.set("companionStatus", companionStatus);
+     await next();
+ });
+ miscRoutes(app, config);
+diff --git a/src/routes/index.ts b/src/routes/index.ts
+index d53457d..b87ce7e 100644
+--- a/src/routes/index.ts
++++ b/src/routes/index.ts
+@@ -11,6 +11,7 @@ import videoPlaybackProxy from "./videoPlaybackProxy.ts";
+ import type { Config } from "../lib/helpers/config.ts";
+ import metrics from "./metrics.ts";
+ import health from "./health.ts";
++import status from "./status.ts";
+ 
+ export const customLogger = () => {
+     return;
+@@ -54,6 +55,7 @@ export const miscRoutes = (
+     config: Config,
+ ) => {
+     app.route("/healthz", health);
++    app.route("/status", status);
+     if (config.server.enable_metrics) {
+         app.route("/metrics", metrics);
+     }
+diff --git a/src/routes/invidious_routes/captions.ts b/src/routes/invidious_routes/captions.ts
+index ac31f7f..93ae733 100644
+--- a/src/routes/invidious_routes/captions.ts
++++ b/src/routes/invidious_routes/captions.ts
+@@ -68,6 +68,7 @@ captionsHandler.get("/:videoId", async (c) => {
+         metrics,
+         tokenMinter: tokenMinter!,
+         sessionRecovery: c.get("sessionRecovery"),
++        companionStatus: c.get("companionStatus"),
+         signal: c.req.raw.signal,
+     });
+ 
+diff --git a/src/routes/invidious_routes/dashManifest.ts b/src/routes/invidious_routes/dashManifest.ts
+index 85a9c56..bd722b0 100644
+--- a/src/routes/invidious_routes/dashManifest.ts
++++ b/src/routes/invidious_routes/dashManifest.ts
+@@ -56,6 +56,7 @@ dashManifest.get("/:videoId", async (c) => {
+         tokenMinter: tokenMinter!,
+         metrics,
+         sessionRecovery: c.get("sessionRecovery"),
++        companionStatus: c.get("companionStatus"),
+         signal: c.req.raw.signal,
+     });
+     const companionError = companionErrorMessage(youtubePlayerResponseJson);
+diff --git a/src/routes/invidious_routes/latestVersion.ts b/src/routes/invidious_routes/latestVersion.ts
+index d8472a8..ba6dc44 100644
+--- a/src/routes/invidious_routes/latestVersion.ts
++++ b/src/routes/invidious_routes/latestVersion.ts
+@@ -60,6 +60,7 @@ latestVersion.get("/", async (c) => {
+         tokenMinter: tokenMinter!,
+         metrics,
+         sessionRecovery: c.get("sessionRecovery"),
++        companionStatus: c.get("companionStatus"),
+         signal: c.req.raw.signal,
+     });
+     const companionError = companionErrorMessage(youtubePlayerResponseJson);
+diff --git a/src/routes/status.ts b/src/routes/status.ts
+new file mode 100644
+index 0000000..256a632
+--- /dev/null
++++ b/src/routes/status.ts
+@@ -0,0 +1,19 @@
++import { Hono } from "hono";
++import type { HonoVariables } from "../lib/types/HonoVariables.ts";
++
++const status = new Hono<{ Variables: HonoVariables }>();
++
++// Polled by the Invidious frontend (check_backends_path), which reads these
++// two fields from an application/json answer.
++status.get("/", (c) => {
++    const companionStatus = c.get("companionStatus");
++    return new Response(
++        JSON.stringify({
++            blocked: companionStatus?.blocked ?? false,
++            blockedCount: companionStatus?.blockedCount ?? 0,
++        }),
++        { headers: { "Content-Type": "application/json" } },
++    );
++});
++
++export default status;
+diff --git a/src/routes/youtube_api_routes/player.ts b/src/routes/youtube_api_routes/player.ts
+index 420e311..537a738 100644
+--- a/src/routes/youtube_api_routes/player.ts
++++ b/src/routes/youtube_api_routes/player.ts
+@@ -48,6 +48,7 @@ player.post("/player", async (c) => {
+                 tokenMinter: tokenMinter!,
+                 metrics,
+                 sessionRecovery: c.get("sessionRecovery"),
++                companionStatus: c.get("companionStatus"),
+                 signal: c.req.raw.signal,
+             }),
+         );
+diff --git a/src/tests/companionStatus_test.ts b/src/tests/companionStatus_test.ts
+new file mode 100644
+index 0000000..2c483fa
+--- /dev/null
++++ b/src/tests/companionStatus_test.ts
+@@ -0,0 +1,60 @@
++import { assertEquals } from "./deps.ts";
++import {
++    CompanionStatus,
++    isYoutubeRefusal,
++} from "../lib/helpers/companionStatus.ts";
++
++Deno.test("only the API's refusals of the client count as YouTube refusing the instance", () => {
++    const failed = (status: number) =>
++        new Error(
++            `Request to https://www.youtube.com/youtubei/v1/player failed with status code ${status}`,
++        );
++    assertEquals(isYoutubeRefusal(failed(403)), true);
++    assertEquals(isYoutubeRefusal(failed(429)), true);
++    assertEquals(isYoutubeRefusal(failed(500)), false);
++    assertEquals(
++        isYoutubeRefusal(new Error("This video is unavailable")),
++        false,
++    );
++});
++
++Deno.test("a run of refused player requests blocks, an answer in between starts it over", () => {
++    let recoveries = 0;
++    const status = new CompanionStatus(() => recoveries++);
++    status.refused();
++    status.refused();
++    status.served();
++    status.refused();
++    status.refused();
++    assertEquals(status.blocked, false);
++    status.refused();
++    assertEquals([status.blocked, status.blockedCount], [true, 1]);
++    // Requests that were already on their way when the block was noticed.
++    status.refused();
++    assertEquals([status.blockedCount, recoveries], [1, 1]);
++});
++
++Deno.test("a failed generation blocks only an instance without a session to serve with", () => {
++    let recoveries = 0;
++    const status = new CompanionStatus(() => recoveries++);
++    status.sessionGenerationFailed(true);
++    assertEquals(status.blocked, false);
++    status.sessionGenerationFailed(false);
++    assertEquals([status.blocked, status.blockedCount], [true, 1]);
++    // Startup is generating already; a second loop would double the load.
++    assertEquals(recoveries, 0);
++});
++
++Deno.test("a block counts the generations that fail during it and ends with one that succeeds", () => {
++    const status = new CompanionStatus();
++    for (let refusal = 0; refusal < 3; refusal++) status.refused();
++    status.sessionGenerationFailed(true);
++    status.sessionGenerationFailed(true);
++    assertEquals([status.blocked, status.blockedCount], [true, 3]);
++    status.sessionGenerated();
++    assertEquals([status.blocked, status.blockedCount], [false, 0]);
++    // The refusals before the block do not count towards the next one.
++    status.refused();
++    status.refused();
++    assertEquals(status.blocked, false);
++});
+diff --git a/src/tests/youtubeSessionRecovery_test.ts b/src/tests/youtubeSessionRecovery_test.ts
+index 31fcdea..3cf49f5 100644
+--- a/src/tests/youtubeSessionRecovery_test.ts
++++ b/src/tests/youtubeSessionRecovery_test.ts
+@@ -8,6 +8,8 @@ import player from "../routes/youtube_api_routes/player.ts";
+ import latestVersion from "../routes/invidious_routes/latestVersion.ts";
+ import dashManifest from "../routes/invidious_routes/dashManifest.ts";
+ import captions from "../routes/invidious_routes/captions.ts";
++import status from "../routes/status.ts";
++import { CompanionStatus } from "../lib/helpers/companionStatus.ts";
+ import {
+     explainYoutubeBlock,
+     isTemporaryPlayerFailure,
+@@ -849,7 +851,10 @@ Deno.test("player recovery endpoints hold requests and provide useful fallback r
+         } as unknown as Innertube,
+         tokenMinter: () => Promise.resolve(token),
+     });
+-    const makeApp = (recovery: YoutubeSessionRecovery) => {
++    const makeApp = (
++        recovery: YoutubeSessionRecovery,
++        companionStatus?: CompanionStatus,
++    ) => {
+         const app = new Hono<{ Variables: HonoVariables }>();
+         app.use("*", async (context, next) => {
+             context.set("config", config);
+@@ -857,8 +862,10 @@ Deno.test("player recovery endpoints hold requests and provide useful fallback r
+             context.set("tokenMinter", recovery.current.tokenMinter);
+             context.set("metrics", undefined);
+             context.set("sessionRecovery", recovery);
++            context.set("companionStatus", companionStatus);
+             await next();
+         });
++        app.route("/status", status);
+         app.route("/youtubei/v1", player);
+         app.route("/latest_version", latestVersion);
+         app.route("/api/manifest/dash/id", dashManifest);
+@@ -1082,6 +1089,91 @@ Deno.test("player recovery endpoints hold requests and provide useful fallback r
+                 assertEquals(await failed.text(), playabilityStatus.reason);
+             }
+         });
++        await test.step("a run of bot checks counts as YouTube refusing the instance", async () => {
++            const companionStatus = new CompanionStatus();
++            const app = makeApp(
++                new YoutubeSessionRecovery(
++                    apiSession(botCheck(), "token"),
++                    () => Promise.reject(new Error("unused")),
++                    options(),
++                ),
++                companionStatus,
++            );
++            await playerRequest(app);
++            await playerRequest(app);
++            assertEquals(companionStatus.blocked, false);
++            await playerRequest(app);
++            assertEquals(companionStatus.blocked, true);
++        });
++        await test.step("a refused instance reports it and answers every endpoint without asking YouTube", async () => {
++            const refusing = apiSession(playerResponse("", "OK"), "token");
++            let asked = 0;
++            Object.assign(refusing.innertubeClient.actions, {
++                execute: () => {
++                    asked++;
++                    return Promise.reject(
++                        new Error(
++                            "Request to https://www.youtube.com/youtubei/v1/player failed with status code 403",
++                        ),
++                    );
++                },
++            });
++            let recoveries = 0;
++            const companionStatus = new CompanionStatus(() => recoveries++);
++            const app = makeApp(
++                new YoutubeSessionRecovery(
++                    refusing,
++                    () => Promise.reject(new Error("unused")),
++                    options(),
++                ),
++                companionStatus,
++            );
++            const reported = async () => {
++                const response = await app.request("/status");
++                assertEquals(
++                    response.headers.get("content-type"),
++                    "application/json",
++                );
++                return await response.json();
++            };
++            const refused = async () => {
++                const response = await playerRequest(app);
++                assertEquals(response.status, 200);
++                const { playabilityStatus } = await response.json();
++                assertEquals(playabilityStatus.status, "ERROR");
++                assertEquals(
++                    playabilityStatus.reason.includes("YouTube is refusing"),
++                    true,
++                );
++                return playabilityStatus.reason;
++            };
++
++            await refused();
++            await refused();
++            assertEquals(await reported(), { blocked: false, blockedCount: 0 });
++            await refused();
++            assertEquals(await reported(), { blocked: true, blockedCount: 1 });
++            assertEquals([asked, recoveries], [3, 1]);
++
++            const reason = await refused();
++            for (
++                const path of [
++                    "/latest_version?id=jNQXAC9IVRw&itag=18",
++                    "/api/manifest/dash/id/jNQXAC9IVRw",
++                    "/api/v1/captions/jNQXAC9IVRw",
++                ]
++            ) {
++                const held = await app.request(path);
++                assertEquals(held.status, 503);
++                assertEquals(await held.text(), reason);
++            }
++            assertEquals(asked, 3);
++
++            companionStatus.sessionGenerated();
++            assertEquals(await reported(), { blocked: false, blockedCount: 0 });
++            await refused();
++            assertEquals(asked, 4);
++        });
+         for (
+             const path of [
+                 "/latest_version?id=jNQXAC9IVRw&itag=18",
+-- 
+2.56.1
+
